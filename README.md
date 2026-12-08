@@ -42,6 +42,20 @@ Say "Optimus", ask for something, and it answers out loud. It runs mostly on you
 - Optional online brain with Claude (add an API key file)
 - Built-in skills: time, weather, timers and alarms, to-do list, notes and memory, screenshots, battery and system status, opening apps and files, media and volume control, web search and news
 
+**Long-term memory**
+- Every chat is saved on your own PC, so Optimus remembers what you said yesterday, after restarts and new days
+- Learns lasting facts about you (studies, plans, deadlines, preferences) and uses them in answers
+- Ask "what did I tell you yesterday?" or "what do you remember about me?"; say "forget everything" to wipe it
+
+**Command Deck dashboard (fully customisable)**
+- Full-screen HUD with live CPU, GPU, memory, temperatures, network, disk and top processes
+- Interactive graphs and pie charts: hover for values, click slices, switch 1/3/5 minute ranges
+- Screen time today, locked vs unlocked time, app usage, weekly chart, hourly activity and a lock/unlock timeline
+- It is the main face of the app: launching Optimus, the tray icon or a second shortcut click all open it (control panel: PANEL button or Ctrl + Alt + O)
+- Opens at start-up and whenever you unlock or wake the laptop (switch off with the SET button); Ctrl + Alt + D or "open dashboard" toggles it
+- STYLE button: 8 colour themes plus custom colour swatches, 5 background tones, fonts and text size, 4 panel styles, 4 background grids, 5 spinning-core styles (Optimus, Reactor, Radar, Readout, Minimal), ring effects, clock style, particles, animation speed, 30/60 fps, and show/hide columns. Everything applies live and is saved
+- 60 fps animation engine: only the moving parts are nudged each frame and the page refreshes one group at a time
+
 **Screen awareness**
 - Take a screenshot and ask "what's on my screen?" (OCR reads the text for you)
 
@@ -234,6 +248,7 @@ Defaults (all changeable in the panel):
 | Show / hide the flying cursor | Ctrl + Alt + F |
 | Voice lock on / off | Ctrl + Alt + L |
 | Assemble animation | Ctrl + Alt + A |
+| Open / close the dashboard | Ctrl + Alt + D |
 
 The default hold-to-talk key is Right Ctrl.
 
@@ -259,6 +274,8 @@ With Telegram set up you can send commands such as `/battery`, `/status`, `/scre
 |---|---|
 | `settings.json` | Your settings |
 | `memory.json`, `todo.json`, `alarms.json` | Notes, to-dos and alarms |
+| `conversation_log.json`, `facts.json` | Your saved chats and the facts Optimus learned (local only) |
+| `usage_log.json` | Screen time, locked time and app usage (local only) |
 | `voiceprint.npy` | Your enrolled voice for the voice lock |
 | `logos/` | Emblem images |
 | `optimus.log` | Log output when run without a console |

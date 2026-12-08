@@ -43,6 +43,7 @@ import collections
 import socket
 import math
 import shutil
+import platform
 import html as html_lib
 import urllib.error
 import urllib.parse
@@ -4306,6 +4307,7 @@ HOTKEY_ACTIONS = [   # (id, label, default shortcut)
     ("flier", "Show / hide the flying cursor", "ctrl+alt+f"),
     ("lock", "Voice lock on / off", "ctrl+alt+l"),
     ("assemble", "Avengers, assemble! (screen animation)", "ctrl+alt+a"),
+    ("hud", "Open / close the dashboard", "ctrl+alt+d"),
 ]
 
 
@@ -4414,6 +4416,8 @@ def run_hotkey_action(name):
     elif name == "assemble":
         choice = settings.get("screen_fx", "Random")
         orb_cmds.put(("assemble", None if choice == "Random" else choice))
+    elif name == "hud":
+        orb_cmds.put(("hud", "toggle", None))
 
 
 def hotkey_loop():
@@ -4527,7 +4531,7 @@ def remove_shortcut(kind):
 
 
 # ======================== older copies and old shortcuts ========================
-APP_VERSION = "10"
+APP_VERSION = "15"
 
 
 def _is_optimus_script(path, cwd=None):
@@ -4644,7 +4648,7 @@ def already_running():
         kernel = ctypes.windll.kernel32
         kernel.CreateMutexW.restype = ctypes.c_void_p
         _instance_handle = kernel.CreateMutexW(
-            None, False, "Local\\OptimusAssistantSingleton10")
+            None, False, "Local\\OptimusAssistantSingleton15")
         if kernel.GetLastError() == 183:        # ERROR_ALREADY_EXISTS
             return True
     except Exception:
@@ -4674,7 +4678,7 @@ def ipc_server():
         try:
             conn.settimeout(1.0)
             if conn.recv(64).strip().lower().startswith(b"panel"):
-                orb_cmds.put(("panel",))
+                orb_cmds.put(("hud", "open", None))
                 conn.sendall(b"ok")
         except Exception:
             pass
@@ -4723,6 +4727,9 @@ def overlay_loop():
             print("Flying cursor unavailable:", error)
             cursor_fx = None
         screen_fx = ScreenFX(root)
+        hud = HudScreen(root)
+        if settings.get("hud_on_start", True):
+            root.after(1200, lambda: hud.open(reason="start"))
         ui = {"size": max(90, min(300, int(settings.get("orb_size",
                                                          ORB_SIZE)))),
               "style": settings.get("orb_style", ORB_STYLE),
@@ -4844,6 +4851,9 @@ def overlay_loop():
             menu.add_command(label="Wake Optimus",
                              command=lambda: wake_queue.put("wake"))
             menu.add_command(label="Control panel...", command=open_panel)
+            menu.add_command(label="Dashboard...",
+                             command=lambda: orb_cmds.put(("hud", "open",
+                                                           None)))
             menu.add_command(label="Stop speaking", command=stop_speaking)
             menu.add_command(
                 label="Flying cursor "
@@ -4946,6 +4956,19 @@ def overlay_loop():
                     open_panel()
                 elif cmd[0] == "assemble":
                     screen_fx.play(cmd[1])
+                elif cmd[0] == "hud":
+                    action = cmd[1]
+                    if action == "open":
+                        hud.open(cmd[2] if len(cmd) > 2 else None)
+                    elif action == "close":
+                        hud.close()
+                    elif action == "toggle":
+                        hud.toggle()
+                    elif (action == "unlock"
+                          and settings.get("hud_on_unlock", True)
+                          and not hud.busy()
+                          and time.time() - hud.last_close > 45):
+                        hud.open(reason="unlock")
                 elif cmd[0] == "alpha":
                     try:
                         root.attributes("-alpha", max(0.3, min(1.0, cmd[1])))
@@ -7209,6 +7232,424 @@ def memory_command(t):
     return None
 
 
+# ======================== long-term memory (v13) ========================
+# Optimus now keeps every chat on disk, learns lasting facts about you, and
+# feeds the right bits back into its brain, so "what I told you yesterday"
+# survives restarts, shutdowns and new days.
+CONVO_FILE = os.path.join(BASE_DIR, "conversation_log.json")
+FACTS_FILE = os.path.join(BASE_DIR, "facts.json")
+mem_lock = threading.RLock()
+mem_state = {"turns": None, "facts": None, "pending": [], "last_extract": 0.0}
+MAX_TURNS = 800
+MAX_FACTS = 160
+KEEP_DAYS = 120
+STOP_WORDS = set((
+    "about above after again also always am an and any are as at be been "
+    "before being below between both but by can could did do does doing "
+    "down during each few for from further had has have having he her here "
+    "hers him his how i if in into is it its just me more most my no nor "
+    "not now of off on once only or other our out over own same she should "
+    "so some such than that the their them then there these they this "
+    "those through to too under until up very was we were what when where "
+    "which while who whom why will with would you your yours yesterday "
+    "today tell told said remember please optimus sir hey okay yes yeah "
+    "know think want need like get got going let make made say talk "
+    "something anything everything thing things really actually").split())
+FACT_RE = re.compile(
+    r"^(?:i(?: am|m|'m| m)|i have|i(?:'ve| ve|ve)|i like|i love|i hate|"
+    r"i prefer|i enjoy|i study|i work|i live|i was born|i play|i use|"
+    r"i want to|i need to|i plan to|i(?:'m| m|m| am) planning|"
+    r"i(?:'m| m|m| am) (?:going to|learning|studying|working|building|"
+    r"making|preparing)|i(?:'ll| ll|ll| will)|"
+    r"my (?:name|birthday|exam|exams|test|tests|interview|class|classes|"
+    r"project|projects|college|university|friend|friends|brother|sister|"
+    r"mom|dad|mother|father|girlfriend|boyfriend|favourite|favorite|goal|"
+    r"dream|hobby|hobbies|job|internship|semester|timetable|schedule|"
+    r"assignment|deadline|results?|laptop|phone|car|bike|dog|cat|pet|"
+    r"city|hometown|home|room|roommate|teacher|professor|sir|mam|"
+    r"birthday|age|number|email|plan|plans)\b|"
+    r"call me|you can call me|remember i|note that i)\b")
+FACT_SKIP = re.compile(
+    r"\b(tired|hungry|bored|sleepy|fine|okay|ok|good|great|back|here|done|"
+    r"ready|sorry|sure|not sure|going to sleep|going to bed|so tired|"
+    r"thirsty|late|busy right now|in a hurry|listening|talking to you|"
+    r"asking you|saying|just testing|testing)\b")
+RECALL_CUES = ("told", "tell you", "said", "say ", "talk", "discuss",
+               "remember", "ask", "mention", "conversation", "chat",
+               "we did", "did we", "did i", "was i")
+QUESTION_WORDS = ("what", "how", "can", "do", "does", "did", "is", "are",
+                  "why", "when", "where", "who", "will", "could", "would",
+                  "should", "tell", "give", "show", "open", "play", "set")
+
+
+def _atomic_save(path, data):
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception as error:
+        print("Memory save problem:", error)
+
+
+def _load_list(path):
+    data = load_json(path, [])
+    return data if isinstance(data, list) else []
+
+
+def load_turns():
+    with mem_lock:
+        if mem_state["turns"] is None:
+            turns = [x for x in _load_list(CONVO_FILE)
+                     if isinstance(x, dict) and "u" in x and "t" in x]
+            cut = time.time() - KEEP_DAYS * 86400
+            mem_state["turns"] = [x for x in turns if x["t"] >= cut][-MAX_TURNS:]
+        return mem_state["turns"]
+
+
+def load_facts():
+    with mem_lock:
+        if mem_state["facts"] is None:
+            facts = [x for x in _load_list(FACTS_FILE)
+                     if isinstance(x, dict) and "f" in x and "t" in x]
+            mem_state["facts"] = facts[-MAX_FACTS:]
+        return mem_state["facts"]
+
+
+def _norm(text):
+    return re.sub(r"[^a-z0-9 ]+", "", text.lower()).strip()
+
+
+def add_fact(text, source="rule"):
+    """Remember one lasting fact. Returns True if it was new."""
+    text = re.sub(r"\s+", " ", (text or "")).strip(" .")
+    if len(text) < 6 or len(text) > 220:
+        return False
+    key = _norm(text)
+    with mem_lock:
+        facts = load_facts()
+        for old in facts:
+            other = _norm(old["f"])
+            if key == other or (
+                    len(key) > 12 and difflib.SequenceMatcher(
+                        None, key, other).ratio() > 0.86):
+                old["t"] = time.time()          # seen again: refresh
+                _atomic_save(FACTS_FILE, facts)
+                return False
+        facts.append({"t": time.time(), "f": text, "s": source})
+        del facts[:-MAX_FACTS]
+        _atomic_save(FACTS_FILE, facts)
+    return True
+
+
+def rule_fact(text):
+    """A quick, no-AI check: did the user just tell us something lasting?"""
+    t = re.sub(r"\s+", " ", (text or "").lower()).strip(" .!")
+    words = t.split()
+    if not 4 <= len(words) <= 28 or "?" in text:
+        return None
+    if words[0] in QUESTION_WORDS or not FACT_RE.match(t):
+        return None
+    if FACT_SKIP.search(t) and len(words) <= 6:
+        return None
+    return t[0].upper() + t[1:]
+
+
+def memory_observe(command):
+    """Called for everything you say or type, before it is run."""
+    fact = rule_fact(command)
+    if fact:
+        add_fact(fact, "said")
+    mem_state["last_user"] = command
+
+
+def log_turn(user, said):
+    user = (user or "").strip()
+    said = (said or "").strip()
+    if not user:
+        return
+    with mem_lock:
+        turns = load_turns()
+        turns.append({"t": time.time(), "u": user[:400], "a": said[:600]})
+        del turns[:-MAX_TURNS]
+        _atomic_save(CONVO_FILE, turns)
+        mem_state["pending"].append((user[:300], said[:300]))
+    set_ = settings.get("smart_memory", True)
+    if set_:
+        extract_wake.set()
+
+
+def day_label(t):
+    then = datetime.fromtimestamp(t)
+    days = (datetime.now().date() - then.date()).days
+    clock = then.strftime("%I:%M %p").lstrip("0").lower()
+    if days == 0:
+        return "today " + clock
+    if days == 1:
+        return "yesterday " + clock
+    if days < 7:
+        return "%s %s" % (then.strftime("%A"), clock)
+    return then.strftime("%d %b")
+
+
+def _keywords(text):
+    return {w for w in re.findall(r"[a-z]{4,}", (text or "").lower())
+            if w not in STOP_WORDS}
+
+
+def day_in_question(question):
+    """The calendar day the user is asking about, if any."""
+    q = " " + (question or "").lower() + " "
+    today = datetime.now().date()
+    if " yesterday" in q or "last night" in q:
+        return today - timedelta(days=1)
+    if "day before yesterday" in q:
+        return today - timedelta(days=2)
+    m = re.search(r"\b(\d+|two|three|four|five|six) days ago\b", q)
+    if m:
+        n = {"two": 2, "three": 3, "four": 4, "five": 5, "six": 6}.get(
+            m.group(1)) or int(m.group(1))
+        return today - timedelta(days=n)
+    for i, name in enumerate(("monday", "tuesday", "wednesday", "thursday",
+                              "friday", "saturday", "sunday")):
+        if "last " + name in q:
+            back = (today.weekday() - i) % 7 or 7
+            return today - timedelta(days=back)
+    if " today" in q or " this morning" in q or "earlier" in q:
+        return today
+    return None
+
+
+def memory_context(question=""):
+    """Text for the brain's system prompt: what it has learned and said."""
+    out = []
+    facts = load_facts()
+    if facts:
+        picked, used = [], 0
+        q_words = _keywords(question)
+        ranked = sorted(facts, key=lambda x: (
+            len(q_words & _keywords(x["f"])) * 3 + x["t"] / 1e9),
+            reverse=True)
+        for fact in ranked:
+            line = "%s (%s)" % (fact["f"], datetime.fromtimestamp(
+                fact["t"]).strftime("%d %b"))
+            if used + len(line) > 1100:
+                break
+            picked.append(line)
+            used += len(line) + 3
+        out.append("You have a real long-term memory that survives restarts. "
+                   "Lasting things the user has told you: "
+                   + " | ".join(picked) + ".")
+    turns = load_turns()
+    if turns:
+        now = time.time()
+        cue = any(c in (question or "").lower() for c in RECALL_CUES)
+        day = day_in_question(question) if cue else None
+        chosen = []
+        if day is not None:
+            chosen = [x for x in turns
+                      if datetime.fromtimestamp(x["t"]).date() == day][-9:]
+        else:
+            older = [x for x in turns if now - x["t"] > 1500]
+            chosen = older[-3:]
+            q_words = _keywords(question)
+            if q_words:
+                scored = []
+                for x in older[:-3]:
+                    score = len(q_words & _keywords(x["u"] + " " + x["a"]))
+                    if score >= 2 or (score == 1 and len(q_words) <= 2):
+                        scored.append((score, x["t"], x))
+                scored.sort(key=lambda s: (s[0], s[1]), reverse=True)
+                for _, _, x in scored[:3]:
+                    if x not in chosen:
+                        chosen.append(x)
+                chosen.sort(key=lambda x: x["t"])
+        if chosen:
+            lines = ["[%s] user: %s / you: %s" % (
+                day_label(x["t"]), x["u"][:150], x["a"][:110])
+                for x in chosen]
+            out.append("Earlier conversations from your saved memory "
+                       "(never claim you can't remember past days; answer "
+                       "from these): " + " || ".join(lines) + ".")
+        elif day is not None:
+            out.append("Your saved memory has no conversation from that "
+                       "day, so say honestly that nothing was saved then.")
+    return " ".join(out)
+
+
+# ---- asking the brain itself to pick out the lasting facts ----
+extract_wake = threading.Event()
+EXTRACT_PROMPT = (
+    "Below is a short chat between a user and their assistant. List only "
+    "LASTING facts about the user (their studies, plans, deadlines, "
+    "preferences, people, projects, habits, goals). Skip chit-chat, "
+    "questions, jokes and anything temporary. Write each fact on its own "
+    "line starting with '- ', as a short plain sentence starting with "
+    "'The user'. At most 4 lines. If there is nothing lasting, write NONE.")
+
+
+def _ask_once(system, user_text):
+    """One non-streaming question to whichever brain is available."""
+    messages = [{"role": "user", "content": user_text}]
+    if online_ready():
+        try:
+            return "".join(online_chunks(system, messages, False))
+        except Exception as error:
+            print("Memory (online) skipped:", error)
+    return "".join(local_chunks(system, messages))
+
+
+def parse_fact_lines(reply):
+    found = []
+    for line in (reply or "").splitlines():
+        line = line.strip()
+        if not line.startswith(("-", "*", "•")):
+            continue
+        line = line.lstrip("-*• ").strip()
+        if line.lower().startswith("the user") and 10 <= len(line) <= 200:
+            found.append(line)
+    return found[:4]
+
+
+def extract_facts_now(pairs):
+    text = "\n".join("User: %s\nAssistant: %s" % p for p in pairs)
+    reply = _ask_once(EXTRACT_PROMPT, text)
+    added = 0
+    for line in parse_fact_lines(reply):
+        if add_fact(line, "ai"):
+            added += 1
+    return added
+
+
+def extractor_loop():
+    while True:
+        extract_wake.wait(60)
+        extract_wake.clear()
+        try:
+            if not settings.get("smart_memory", True):
+                continue
+            with mem_lock:
+                pending = list(mem_state["pending"])
+            idle = (not working["on"]
+                    and time.time() - last_spoken_at["t"] > 20)
+            if not pending or not idle:
+                continue
+            enough = len(pending) >= 4 or (
+                time.time() - mem_state["last_extract"] > 900)
+            if not enough:
+                continue
+            with mem_lock:
+                mem_state["pending"] = []
+            mem_state["last_extract"] = time.time()
+            extract_facts_now(pending[-6:])
+        except Exception as error:
+            print("Memory learning skipped:", error)
+
+
+# ---- voice commands about memory ----
+_memory_command_v12 = memory_command
+
+
+def _fact_list(limit=6):
+    facts = sorted(load_facts(), key=lambda x: x["t"], reverse=True)[:limit]
+    return [f["f"].rstrip(".") + "." for f in facts]
+
+
+def memory_command(t):
+    day_words = ("yesterday", "today", "last night", "earlier", "days ago",
+                 "last monday", "last tuesday", "last wednesday",
+                 "last thursday", "last friday", "last saturday",
+                 "last sunday")
+    asks_past = (any(p in t for p in ("what did i tell you",
+                                      "what did i say", "what did we talk",
+                                      "what did we discuss",
+                                      "what have i told you",
+                                      "do you remember what i",
+                                      "do you remember yesterday",
+                                      "what did i ask you",
+                                      "what was i saying"))
+                 or t.startswith("do you remember"))
+    if asks_past and any(w in t for w in day_words):
+        day = day_in_question(t)
+        turns = [x for x in load_turns()
+                 if day and datetime.fromtimestamp(x["t"]).date() == day]
+        facts = [f for f in load_facts() if day and datetime.fromtimestamp(
+            f["t"]).date() == day]
+        name = "yesterday" if day == datetime.now().date() - timedelta(
+            days=1) else ("today" if day == datetime.now().date()
+                          else day.strftime("%A the %d of %B"))
+        if not turns and not facts:
+            return "I don't have anything saved from %s." % name
+        lines = ["Here's what we covered %s." % name]
+        seen = set()
+        for f in facts[:4]:
+            lines.append("You told me: " + f["f"].rstrip(".") + ".")
+            seen.add(_norm(f["f"]))
+        for x in turns:
+            if len(lines) >= 7:
+                break
+            if _norm(x["u"]) in seen:
+                continue
+            lines.append("You said: " + x["u"].rstrip(".") + ".")
+        return lines
+    if any(p in t for p in ("what do you remember about me",
+                            "what do you know about me",
+                            "what have you learned about me")):
+        items = load_json(MEMORY_FILE, [])
+        facts = _fact_list(6)
+        if not items and not facts:
+            return ("I haven't learned much yet. Just talk to me normally "
+                    "and I'll pick things up.")
+        return (["Here's what I know."] + [i + "." for i in items[-4:]]
+                + facts)
+    if t in ("forget everything", "clear your memory", "clear my memory",
+             "wipe your memory", "forget everything about me"):
+        with mem_lock:
+            mem_state["turns"], mem_state["facts"] = [], []
+            mem_state["pending"] = []
+            _atomic_save(CONVO_FILE, [])
+            _atomic_save(FACTS_FILE, [])
+        save_json(MEMORY_FILE, [])
+        return "Everything is wiped. Memory, facts and past chats."
+    if t in ("forget our conversations", "clear conversation history",
+             "forget our chats", "clear our chat history"):
+        with mem_lock:
+            mem_state["turns"] = []
+            _atomic_save(CONVO_FILE, [])
+        return "Past conversations cleared."
+    m = re.match(r"^forget(?: that| about)?\s+(.+)$", t)
+    if m:
+        key = re.sub(r"^(?:the|my|about)\s+", "", m.group(1).strip())
+        with mem_lock:
+            facts = load_facts()
+            keep = [f for f in facts if key not in f["f"].lower()]
+            if len(keep) < len(facts):
+                mem_state["facts"] = keep
+                _atomic_save(FACTS_FILE, keep)
+                removed = True
+            else:
+                removed = False
+        reply = _memory_command_v12(t)
+        if removed and (reply is None or "didn't have" in str(reply)):
+            return "Forgotten."
+        return reply
+    return _memory_command_v12(t)
+
+
+def memory_stats():
+    turns, facts = load_turns(), load_facts()
+    latest = sorted(facts, key=lambda x: x["t"], reverse=True)[:5]
+    days = {datetime.fromtimestamp(x["t"]).date() for x in turns}
+    return {"turns": len(turns), "facts": len(facts), "days": len(days),
+            "latest": [f["f"] for f in latest]}
+
+
+def start_memory():
+    load_turns()
+    load_facts()
+    threading.Thread(target=extractor_loop, daemon=True).start()
+
+
 def notes_command(t):
     m = re.match(r"^(?:take a note|make a note|note down|write down)"
                  r"(?: that)?\s+(.+)$", t)
@@ -7941,7 +8382,7 @@ def do_command(text):
     reply = power_command(t, words)
     if reply:
         return reply
-    for handler in (mode_command, focus_command, gaming_command):
+    for handler in (hud_command, mode_command, focus_command, gaming_command):
         reply = handler(t, words)
         if reply:
             return reply
@@ -8036,7 +8477,7 @@ def is_end(command):
 
 
 # ======================== the AI brain ========================
-def build_system_prompt():
+def build_system_prompt(question=""):
     now = datetime.now()
     parts = [PERSONA, "Right now it is %s." % now.strftime(
         "%A, %d %B %Y, %I:%M %p")]
@@ -8054,6 +8495,12 @@ def build_system_prompt():
     memory = memory_text()
     if memory:
         parts.append("Things the user asked you to remember: " + memory + ".")
+    try:
+        long_term = memory_context(question)
+        if long_term:
+            parts.append(long_term)
+    except Exception as error:
+        print("Long-term memory skipped:", error)
     if my_city():
         parts.append("The user lives near %s." % my_city())
     if news_cache["titles"]:
@@ -8109,7 +8556,7 @@ def local_chunks(system, messages):
         "messages": [{"role": "system", "content": system}] + messages,
         "stream": True,
         "keep_alive": BRAIN_KEEP_ALIVE,
-        "options": {"num_predict": 200, "num_ctx": 3072,
+        "options": {"num_predict": 200, "num_ctx": 4096,
                     "temperature": 0.8},
     }).encode("utf-8")
     request = urllib.request.Request(
@@ -8174,7 +8621,7 @@ def ask_brain(question, context="", note=None):
     history = history[-12:]
     while history and history[0]["role"] != "user":
         history.pop(0)
-    system = build_system_prompt()
+    system = build_system_prompt(question)
     if context:
         system += " " + (note or RESEARCH_NOTE) + " Text: " + context
     collected = []
@@ -8207,6 +8654,10 @@ def ask_brain(question, context="", note=None):
         said = "".join(collected).strip()
         if said:
             history.append({"role": "assistant", "content": said})
+            try:
+                log_turn(mem_state.get("last_user") or question, said)
+            except Exception as error:
+                print("Chat not saved:", error)
         elif history and history[-1]["role"] == "user":
             history.pop()
 
@@ -8515,6 +8966,9 @@ def start_tray():
         def open_control_panel(icon, item):
             orb_cmds.put(("panel",))
 
+        def open_dashboard(icon, item):
+            orb_cmds.put(("hud", "open", None))
+
         def toggle_lock(icon, item):
             save_setting("voice_lock", not lock_enabled())
 
@@ -8531,8 +8985,9 @@ def start_tray():
                 os._exit(0)
 
         menu = pystray.Menu(
-            pystray.MenuItem("Open control panel", open_control_panel,
+            pystray.MenuItem("Open dashboard", open_dashboard,
                              default=True),
+            pystray.MenuItem("Open control panel", open_control_panel),
             pystray.MenuItem("Mute Optimus", toggle_mute,
                              checked=lambda item: state["muted"]),
             pystray.MenuItem("Voice lock", toggle_lock,
@@ -8545,6 +9000,3310 @@ def start_tray():
         tray_ref["icon"].run_detached()
     except Exception as error:
         print("Tray icon unavailable:", error)
+
+
+# ======================== laptop vitals + usage tracking (v13) ========================
+# Live CPU / GPU / memory / temperature / network readings for the dashboard,
+# and a quiet tracker that records screen time, locked time and app usage.
+USAGE_FILE = os.path.join(BASE_DIR, "usage_log.json")
+IDLE_AFTER = 300            # seconds without input before "active" becomes "idle"
+SLEEP_GAP = 40              # a gap bigger than this between ticks = asleep/off
+
+
+def hidden_run(cmd, timeout=6):
+    """Run a console tool without flashing a window; returns its text."""
+    try:
+        kwargs = {}
+        if os.name == "nt":
+            kwargs["creationflags"] = 0x08000000
+        out = subprocess.run(cmd, capture_output=True, text=True,
+                             timeout=timeout, **kwargs)
+        return out.stdout or ""
+    except Exception:
+        return ""
+
+
+def _num(text):
+    try:
+        return float(str(text).strip().replace("[N/A]", "").replace(
+            "N/A", "") or "nan")
+    except Exception:
+        return None
+
+
+def _finite(x):
+    return x is not None and x == x
+
+
+def parse_nvidia(text):
+    """Parse nvidia-smi csv: name,temp,util,mem_used,mem_total,power,clock."""
+    for line in (text or "").splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) >= 5 and parts[0]:
+            vals = [_num(p) for p in parts[1:]]
+            vals += [None] * (6 - len(vals))
+            return {"name": parts[0], "temp": vals[0], "util": vals[1],
+                    "mem_used": vals[2], "mem_total": vals[3],
+                    "power": vals[4], "clock": vals[5]}
+    return None
+
+
+def parse_typeperf(text):
+    """Values from one typeperf sample: [(column name, number), ...]."""
+    import csv
+    rows = [r for r in csv.reader((text or "").splitlines()) if len(r) > 1]
+    if len(rows) < 2:
+        return []
+    names, values = rows[0], rows[1]
+    out = []
+    for name, val in zip(names[1:], values[1:]):
+        number = _num(val)
+        if _finite(number):
+            out.append((name, number))
+    return out
+
+
+def parse_wifi(text):
+    ssid, signal = "", 0
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if s.lower().startswith("ssid") and "bssid" not in s.lower():
+            ssid = s.split(":", 1)[-1].strip()
+        elif s.lower().startswith("signal"):
+            try:
+                signal = int(s.split(":", 1)[-1].strip().rstrip("%"))
+            except Exception:
+                pass
+    return ssid, signal
+
+
+def nice_cpu_name(name):
+    name = re.sub(r"\((?:R|TM|tm|r)\)", "", name or "")
+    name = re.sub(r"\s+CPU\b", "", name)
+    name = re.sub(r"\s+@.*$", "", name)
+    return re.sub(r"\s+", " ", name).strip()
+
+
+def read_cpu_name():
+    try:
+        import winreg
+        key = winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
+        value = winreg.QueryValueEx(key, "ProcessorNameString")[0]
+        return nice_cpu_name(value)
+    except Exception:
+        pass
+    try:
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                if line.startswith("model name"):
+                    return nice_cpu_name(line.split(":", 1)[1])
+    except Exception:
+        pass
+    return nice_cpu_name(platform.processor()) or "Processor"
+
+
+def read_gpu_names():
+    text = hidden_run(["powershell", "-NoProfile", "-Command",
+                       "Get-CimInstance Win32_VideoController | "
+                       "Select-Object -ExpandProperty Name"], 10)
+    names = [n.strip() for n in text.splitlines() if n.strip()
+             and "basic" not in n.lower()]
+    return names
+
+
+def nvidia_exe():
+    found = shutil.which("nvidia-smi")
+    if found:
+        return found
+    for path in (r"C:\Windows\System32\nvidia-smi.exe",
+                 r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe"):
+        if os.path.exists(path):
+            return path
+    return None
+
+
+TEMP_PS = {
+    "lhm": ("Get-CimInstance -Namespace root/LibreHardwareMonitor "
+            "-ClassName Sensor -ErrorAction SilentlyContinue | Where-Object "
+            "{$_.SensorType -eq 'Temperature' -and $_.Name -match "
+            "'CPU|Core|Package'} | Select-Object -ExpandProperty Value"),
+    "ohm": ("Get-CimInstance -Namespace root/OpenHardwareMonitor "
+            "-ClassName Sensor -ErrorAction SilentlyContinue | Where-Object "
+            "{$_.SensorType -eq 'Temperature' -and $_.Name -match "
+            "'CPU|Core|Package'} | Select-Object -ExpandProperty Value"),
+    "acpi": ("Get-CimInstance -Namespace root/wmi -ClassName "
+             "MSAcpi_ThermalZoneTemperature -ErrorAction SilentlyContinue | "
+             "Select-Object -ExpandProperty CurrentTemperature"),
+}
+
+
+def sane_temp(value):
+    return value if _finite(value) and 15 <= value <= 115 else None
+
+
+def read_cpu_temp(order):
+    """Try each way of reading the CPU temperature; returns (celsius, how)."""
+    for how in order:
+        value = None
+        if how == "zone":
+            samples = parse_typeperf(hidden_run(
+                ["typeperf", r"\Thermal Zone Information(*)\Temperature",
+                 "-sc", "1"], 6))
+            temps = [sane_temp(v - 273.15 if v > 200 else v)
+                     for _, v in samples]
+            temps = [t for t in temps if t is not None]
+            value = max(temps) if temps else None
+        else:
+            text = hidden_run(["powershell", "-NoProfile", "-Command",
+                               TEMP_PS[how]], 8)
+            nums = [_num(x) for x in text.split()]
+            if how == "acpi":
+                nums = [n / 10.0 - 273.15 for n in nums if _finite(n)]
+            temps = [sane_temp(n) for n in nums if _finite(n)]
+            temps = [t for t in temps if t is not None]
+            value = max(temps) if temps else None
+        if value is not None:
+            return value, how
+    return None, None
+
+
+def read_gpu_util_generic():
+    samples = parse_typeperf(hidden_run(
+        ["typeperf", r"\GPU Engine(*)\Utilization Percentage", "-sc", "1"],
+        8))
+    total = sum(v for n, v in samples if "engtype_3D" in n)
+    return min(100.0, total) if samples else None
+
+
+class Vitals:
+    """Background readings of this laptop, kept as short histories."""
+    SPAN = 300
+
+    def __init__(self):
+        keys = ("cpu", "ram", "gpu", "gtemp", "ctemp", "down", "up",
+                "vram", "dread", "dwrite")
+        self.h = {k: collections.deque(maxlen=self.SPAN) for k in keys}
+        self.cores = []
+        self.now = {}
+        self.procs = []
+        self.drives = []
+        self.net = {"ssid": "", "signal": 0, "ip": ""}
+        self.gpu = {"name": "", "util": None, "temp": None, "mem_used": None,
+                    "mem_total": None, "power": None, "clock": None}
+        self.temp_how = None
+        self.temp_retry = 0.0
+        self.static = {"cpu": read_cpu_name(),
+                       "cores": psutil.cpu_count(logical=False) or 1,
+                       "threads": psutil.cpu_count(logical=True) or 1,
+                       "ram": psutil.virtual_memory().total,
+                       "host": platform.node(), "os": self._os_name(),
+                       "gpus": [], "gpu_name": ""}
+        self.active_until = 0.0
+        self.started = False
+        self.lock = threading.Lock()
+        self._net_last = None
+        self._disk_last = None
+        self._pobj = {}
+        psutil.cpu_percent(percpu=True)
+
+    @staticmethod
+    def _os_name():
+        try:
+            build = sys.getwindowsversion().build
+            return "Windows 11" if build >= 22000 else "Windows 10"
+        except Exception:
+            return platform.system() + " " + platform.release()
+
+    def touch(self):
+        """The dashboard calls this so the heavier readings keep running."""
+        self.active_until = time.time() + 15
+
+    def hot(self):
+        return time.time() < self.active_until
+
+    def start(self):
+        if self.started:
+            return
+        self.started = True
+        threading.Thread(target=self._fast_loop, daemon=True).start()
+        threading.Thread(target=self._slow_loop, daemon=True).start()
+
+    def push(self, key, value):
+        self.h[key].append(value)
+
+    def _fast_loop(self):
+        while True:
+            try:
+                self.sample_fast()
+            except Exception as error:
+                print("Vitals read problem:", error)
+            time.sleep(1.0)
+
+    def sample_fast(self):
+        now = time.time()
+        cores = psutil.cpu_percent(percpu=True)
+        total = sum(cores) / len(cores) if cores else 0.0
+        vm = psutil.virtual_memory()
+        swap = psutil.swap_memory()
+        try:
+            freq = psutil.cpu_freq()
+            mhz = freq.current if freq else 0
+        except Exception:
+            mhz = 0
+        net = psutil.net_io_counters()
+        down = up = 0.0
+        if self._net_last:
+            dt = max(0.2, now - self._net_last[0])
+            down = max(0.0, (net.bytes_recv - self._net_last[1]) / dt)
+            up = max(0.0, (net.bytes_sent - self._net_last[2]) / dt)
+        self._net_last = (now, net.bytes_recv, net.bytes_sent)
+        dread = dwrite = 0.0
+        try:
+            io = psutil.disk_io_counters()
+            if io and self._disk_last:
+                dt = max(0.2, now - self._disk_last[0])
+                dread = max(0.0, (io.read_bytes - self._disk_last[1]) / dt)
+                dwrite = max(0.0, (io.write_bytes - self._disk_last[2]) / dt)
+            if io:
+                self._disk_last = (now, io.read_bytes, io.write_bytes)
+        except Exception:
+            pass
+        try:
+            battery = psutil.sensors_battery()
+        except Exception:
+            battery = None
+        with self.lock:
+            self.cores = cores
+            self.now.update({
+                "cpu": total, "mhz": mhz, "ram": vm.percent,
+                "ram_used": vm.used, "ram_total": vm.total,
+                "swap": swap.percent, "swap_used": swap.used,
+                "swap_total": swap.total,
+                "down": down, "up": up, "dread": dread, "dwrite": dwrite,
+                "battery": battery.percent if battery else None,
+                "plugged": battery.power_plugged if battery else None,
+                "secsleft": (battery.secsleft if battery
+                             and battery.secsleft and battery.secsleft > 0
+                             else None),
+                "boot": psutil.boot_time()})
+            self.push("cpu", total)
+            self.push("ram", vm.percent)
+            self.push("down", down)
+            self.push("up", up)
+            self.push("dread", dread)
+            self.push("dwrite", dwrite)
+            gpu_util = self.gpu.get("util")
+            self.push("gpu", gpu_util if _finite(gpu_util) else 0.0)
+            gt = self.gpu.get("temp")
+            self.push("gtemp", gt if _finite(gt) else 0.0)
+            ct = self.now.get("ctemp")
+            self.push("ctemp", ct if _finite(ct) else 0.0)
+            mu, mt = self.gpu.get("mem_used"), self.gpu.get("mem_total")
+            self.push("vram", (100.0 * mu / mt) if _finite(mu) and _finite(
+                mt) and mt else 0.0)
+        if self.hot() and int(now) % 4 == 0:
+            self.sample_processes()
+        if not self.drives or (self.hot() and int(now) % 20 == 0):
+            self.sample_drives()
+
+    def sample_processes(self):
+        rows = []
+        for proc in psutil.process_iter(["pid", "name", "memory_info"]):
+            try:
+                info = proc.info
+                pid = info["pid"]
+                handle = self._pobj.get(pid)
+                if handle is None:
+                    handle = self._pobj[pid] = proc
+                    handle.cpu_percent(None)
+                    continue
+                cpu = handle.cpu_percent(None) / max(
+                    1, self.static["threads"])
+                mem = info["memory_info"].rss if info["memory_info"] else 0
+                rows.append((info["name"] or "?", cpu, mem))
+            except Exception:
+                continue
+        alive = {p.pid for p in psutil.process_iter()} if len(
+            self._pobj) > 600 else None
+        if alive is not None:
+            self._pobj = {k: v for k, v in self._pobj.items() if k in alive}
+        merged = {}
+        for name, cpu, mem in rows:
+            entry = merged.setdefault(name, [0.0, 0])
+            entry[0] += cpu
+            entry[1] += mem
+        with self.lock:
+            self.procs = sorted(((n, v[0], v[1]) for n, v in merged.items()),
+                                key=lambda r: r[1] * 4 + r[2] / 1e8,
+                                reverse=True)[:8]
+
+    def sample_drives(self):
+        drives = []
+        for part in psutil.disk_partitions(all=False):
+            if "cdrom" in part.opts or not part.fstype:
+                continue
+            try:
+                use = psutil.disk_usage(part.mountpoint)
+            except Exception:
+                continue
+            drives.append({"name": part.mountpoint.rstrip("\\/") or "/",
+                           "total": use.total, "used": use.used,
+                           "pct": use.percent})
+        with self.lock:
+            self.drives = drives[:6]
+
+    # ---- slower readings, only while the dashboard is open ----
+    def _slow_loop(self):
+        names_done = False
+        last_wifi = 0.0
+        last_temp = 0.0
+        while True:
+            try:
+                if not names_done:
+                    names_done = True
+                    self.static["gpus"] = read_gpu_names()
+                    self.static["gpu_name"] = (self.static["gpus"][-1]
+                                               if self.static["gpus"] else "")
+                if self.hot():
+                    self.sample_gpu()
+                    t = time.time()
+                    if t - last_temp > 6:
+                        last_temp = t
+                        self.sample_temp()
+                    if t - last_wifi > 30:
+                        last_wifi = t
+                        self.sample_wifi()
+            except Exception as error:
+                print("Slow vitals problem:", error)
+            time.sleep(2.5)
+
+    def sample_gpu(self):
+        exe = nvidia_exe()
+        info = None
+        if exe:
+            info = parse_nvidia(hidden_run(
+                [exe, "--query-gpu=name,temperature.gpu,utilization.gpu,"
+                 "memory.used,memory.total,power.draw,clocks.sm",
+                 "--format=csv,noheader,nounits"], 5))
+        if info:
+            with self.lock:
+                self.gpu = info
+                self.static["gpu_name"] = info["name"]
+            return
+        util = read_gpu_util_generic()
+        with self.lock:
+            self.gpu = {"name": self.static["gpu_name"], "util": util,
+                        "temp": None, "mem_used": None, "mem_total": None,
+                        "power": None, "clock": None}
+
+    def sample_temp(self):
+        if time.time() < self.temp_retry:
+            return
+        order = ([self.temp_how] if self.temp_how
+                 else ["zone", "lhm", "acpi", "ohm"])
+        value, how = read_cpu_temp(order)
+        if value is None and self.temp_how:
+            self.temp_how = None
+            value, how = read_cpu_temp(["zone", "lhm", "acpi", "ohm"])
+        with self.lock:
+            self.now["ctemp"] = value
+            if how:
+                self.temp_how = how
+        if value is None:
+            self.temp_retry = time.time() + 90   # no sensor: don't keep asking
+
+    def sample_wifi(self):
+        ssid, signal = parse_wifi(hidden_run(
+            ["netsh", "wlan", "show", "interfaces"], 5))
+        ip = ""
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("10.255.255.255", 1))
+            ip = s.getsockname()[0]
+            s.close()
+        except Exception:
+            pass
+        with self.lock:
+            self.net = {"ssid": ssid, "signal": signal, "ip": ip}
+
+
+# ---------------- screen time, locked time, app usage ----------------
+APP_NAMES = {
+    "chrome.exe": "Chrome", "msedge.exe": "Edge", "firefox.exe": "Firefox",
+    "code.exe": "VS Code", "pythonw.exe": "Python", "python.exe": "Python",
+    "explorer.exe": "File Explorer", "whatsapp.exe": "WhatsApp",
+    "whatsapp.root.exe": "WhatsApp", "spotify.exe": "Spotify",
+    "steam.exe": "Steam", "steamwebhelper.exe": "Steam",
+    "vlc.exe": "VLC", "winword.exe": "Word", "excel.exe": "Excel",
+    "powerpnt.exe": "PowerPoint", "notepad.exe": "Notepad",
+    "cmd.exe": "Terminal", "windowsterminal.exe": "Terminal",
+    "powershell.exe": "Terminal", "discord.exe": "Discord",
+    "telegram.exe": "Telegram", "teams.exe": "Teams", "zoom.exe": "Zoom",
+    "matlab.exe": "MATLAB", "ltspice.exe": "LTspice",
+    "xvii.exe": "LTspice", "claude.exe": "Claude", "canva.exe": "Canva",
+    "acrobat.exe": "Acrobat", "kmplayer64x.exe": "KMPlayer",
+    "applicationframehost.exe": "Windows apps",
+    "systemsettings.exe": "Settings", "taskmgr.exe": "Task Manager",
+    "arduino ide.exe": "Arduino IDE", "obs64.exe": "OBS",
+    "epicgameslauncher.exe": "Epic Games", "qbittorrent.exe": "qBittorrent",
+    "gta4.exe": "GTA IV", "teamviewer.exe": "TeamViewer"}
+SKIP_APPS = {"lockapp.exe", "logonui.exe", "searchhost.exe",
+             "searchapp.exe", "startmenuexperiencehost.exe",
+             "shellexperiencehost.exe", "textinputhost.exe"}
+
+
+def friendly_app(exe_name):
+    key = (exe_name or "").lower()
+    if key in APP_NAMES:
+        return APP_NAMES[key]
+    base = re.sub(r"\.exe$", "", exe_name or "", flags=re.I)
+    return base[:1].upper() + base[1:] if base else "Other"
+
+
+class WinProvider:
+    """Asks Windows: is the PC locked, how long since the last input, and
+    which program has the front window."""
+
+    def __init__(self):
+        self.user32 = ctypes.windll.user32
+        self.kernel32 = ctypes.windll.kernel32
+        self.user32.OpenInputDesktop.restype = ctypes.c_void_p
+        self.user32.CloseDesktop.argtypes = [ctypes.c_void_p]
+        self.kernel32.GetTickCount.restype = ctypes.c_uint
+        self.names = {}
+
+    def locked(self):
+        handle = self.user32.OpenInputDesktop(0, False, 0x0100)
+        if not handle:
+            return True
+        self.user32.CloseDesktop(handle)
+        return False
+
+    def idle(self):
+        class LASTINPUTINFO(ctypes.Structure):
+            _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+        info = LASTINPUTINFO()
+        info.cbSize = ctypes.sizeof(info)
+        if not self.user32.GetLastInputInfo(ctypes.byref(info)):
+            return 0.0
+        return ((self.kernel32.GetTickCount() - info.dwTime)
+                & 0xFFFFFFFF) / 1000.0
+
+    def app(self):
+        hwnd = self.user32.GetForegroundWindow()
+        if not hwnd:
+            return None
+        pid = ctypes.c_ulong()
+        self.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return None
+        name = self.names.get(pid.value)
+        if name is None:
+            try:
+                name = psutil.Process(pid.value).name()
+            except Exception:
+                name = ""
+            if len(self.names) > 400:
+                self.names.clear()
+            self.names[pid.value] = name
+        return name or None
+
+
+class UsageTracker:
+    """Counts active, idle, locked and asleep seconds per day, plus which
+    app was in front, and remembers it in usage_log.json."""
+
+    def __init__(self, path=None, provider=None):
+        self.path = path or USAGE_FILE
+        self.provider = provider
+        self.lock = threading.RLock()
+        self.days = {}
+        self.dirty = False
+        self.last = None            # (time, locked)
+        self.last_save = 0.0
+        self.on_unlock = None
+        self.pending = False
+        self.state = {"locked": False, "idle": 0.0, "app": None}
+        self.load()
+
+    def load(self):
+        data = load_json(self.path, {})
+        self.days = data.get("days", {}) if isinstance(data, dict) else {}
+
+    def save(self, force=False):
+        now = time.time()
+        if not (self.dirty and (force or now - self.last_save > 20)):
+            return
+        with self.lock:
+            cut = (datetime.now() - timedelta(days=95)).strftime("%Y-%m-%d")
+            self.days = {k: v for k, v in self.days.items() if k >= cut}
+            _atomic_save(self.path, {"days": self.days})
+        self.dirty = False
+        self.last_save = now
+
+    def day(self, key):
+        d = self.days.get(key)
+        if d is None:
+            d = self.days[key] = {
+                "active": 0.0, "idle": 0.0, "locked": 0.0, "off": 0.0,
+                "unlocks": 0, "apps": {}, "hours": [0.0] * 24, "events": [],
+                "first": None, "last": None}
+        return d
+
+    def event(self, name, when, count=False, extra=None):
+        key = datetime.fromtimestamp(when).strftime("%Y-%m-%d")
+        d = self.day(key)
+        d["events"].append([int(when), name] + (
+            [int(extra)] if extra is not None else []))
+        del d["events"][:-120]
+        if count or name in ("unlock", "start"):
+            d["unlocks"] += 1
+        self.dirty = True
+
+    def add_span(self, field, start, end):
+        """Add [start, end) seconds to a field, split at midnight."""
+        while start < end:
+            then = datetime.fromtimestamp(start)
+            midnight = datetime(then.year, then.month, then.day) + timedelta(
+                days=1)
+            stop = min(end, midnight.timestamp())
+            d = self.day(then.strftime("%Y-%m-%d"))
+            d[field] += stop - start
+            start = stop
+        self.dirty = True
+
+    def tick(self, now=None):
+        now = time.time() if now is None else now
+        p = self.provider
+        locked = bool(p.locked())
+        idle = float(p.idle()) if not locked else 0.0
+        app = None if locked else p.app()
+        self.state = {"locked": locked, "idle": idle, "app": app}
+        with self.lock:
+            if self.last is None:
+                self.last = (now, locked)
+                self.event("start", now)
+                d = self.day(datetime.fromtimestamp(now).strftime("%Y-%m-%d"))
+                d["first"] = d["first"] or int(now)
+                return
+            then, was_locked = self.last
+            dt = now - then
+            if dt > SLEEP_GAP:
+                # the laptop was asleep or off for this long
+                self.add_span("off", then, now)
+                self.event("resume", now, count=not locked, extra=then)
+                self.pending = True
+                dt = 0
+            elif dt > 0:
+                if was_locked:
+                    self.add_span("locked", then, now)
+                elif idle >= IDLE_AFTER:
+                    self.add_span("idle", then, now)
+                else:
+                    self.add_span("active", then, now)
+                    key = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+                    d = self.day(key)
+                    if app and app.lower() not in SKIP_APPS:
+                        nice = friendly_app(app)
+                        d["apps"][nice] = d["apps"].get(nice, 0.0) + dt
+                    d["hours"][datetime.fromtimestamp(now).hour] += dt
+            if locked != was_locked:
+                self.event("lock" if locked else "unlock", now)
+                if not locked:
+                    self.pending = True
+            key = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+            d = self.day(key)
+            d["first"] = d["first"] or int(now)
+            d["last"] = int(now)
+            self.last = (now, locked)
+        fire = self.pending and not locked
+        if fire:
+            self.pending = False
+        self.save(force=fire)
+        if fire and self.on_unlock:
+            try:
+                self.on_unlock()
+            except Exception as error:
+                print("Unlock hook problem:", error)
+
+    def run(self):
+        while True:
+            try:
+                self.tick()
+            except Exception as error:
+                print("Usage tracker problem:", error)
+            time.sleep(2.0)
+
+    # ---- summaries for the dashboard ----
+    def today_key(self, offset=0):
+        return (datetime.now() - timedelta(days=offset)).strftime("%Y-%m-%d")
+
+    def summary(self, offset=0):
+        with self.lock:
+            return self._summary(offset)
+
+    def _summary(self, offset=0):
+        d = self.days.get(self.today_key(offset)) or self.day(
+            self.today_key(offset))
+        unlocked = d["active"] + d["idle"]
+        return {"active": d["active"], "idle": d["idle"],
+                "locked": d["locked"], "off": d["off"],
+                "unlocked": unlocked, "unlocks": d["unlocks"],
+                "first": d["first"], "last": d["last"],
+                "events": list(d["events"]), "hours": list(d["hours"])}
+
+    def week(self):
+        with self.lock:
+            return self._week()
+
+    def _week(self):
+        rows = []
+        for back in range(6, -1, -1):
+            day = datetime.now() - timedelta(days=back)
+            d = self.days.get(day.strftime("%Y-%m-%d"))
+            rows.append((day.strftime("%a"),
+                         d["active"] if d else 0.0,
+                         d["idle"] if d else 0.0,
+                         d["locked"] if d else 0.0))
+        return rows
+
+    def top_apps(self, days=1, limit=6):
+        with self.lock:
+            return self._top_apps(days, limit)
+
+    def _top_apps(self, days=1, limit=6):
+        total = {}
+        for back in range(days):
+            d = self.days.get(self.today_key(back))
+            if not d:
+                continue
+            for name, secs in d["apps"].items():
+                total[name] = total.get(name, 0.0) + secs
+        ranked = sorted(total.items(), key=lambda kv: kv[1], reverse=True)
+        top = ranked[:limit]
+        rest = sum(v for _, v in ranked[limit:])
+        if rest > 0:
+            top.append(("Other", rest))
+        return top
+
+
+vitals = None
+usage = None
+
+
+def start_vitals(on_unlock=None):
+    """Start the vitals readers and the screen-time tracker."""
+    global vitals, usage
+    try:
+        vitals = Vitals()
+        vitals.start()
+    except Exception as error:
+        log_problem("the vitals reader")
+        print("Vitals unavailable:", error)
+    try:
+        usage = UsageTracker(provider=WinProvider())
+        usage.on_unlock = on_unlock
+        threading.Thread(target=usage.run, daemon=True).start()
+    except Exception as error:
+        log_problem("the screen-time tracker")
+        print("Screen-time tracker unavailable:", error)
+
+
+# ======================== full-screen dashboard (v15) ========================
+# The Command Deck: one full-screen page with every laptop reading in a
+# compact tile around a spinning core. Click any tile or ring sector to
+# expand it. It opens when Optimus starts and whenever you unlock or wake
+# the laptop (switch off with the SET button), or any time with Ctrl+Alt+D
+# or "open dashboard". Esc closes the open panel, then the dashboard.
+HUD_BG = "#03040a"
+HUD_TEXT = "#eeeaf8"
+HUD_DIM = "#8f8aa8"
+HUD_BAD = "#ff5f73"
+HUD_WARN = "#f2b84b"
+
+
+def fmt_dur(sec):
+    sec = int(max(0, sec))
+    if sec < 60:
+        return "%ds" % sec
+    hours, minutes = divmod(sec // 60, 60)
+    return ("%dh %02dm" % (hours, minutes)) if hours else "%dm" % minutes
+
+
+def fmt_bytes(n):
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return ("%.0f %s" if n >= 100 or unit == "B" else "%.1f %s") % (
+                n, unit)
+        n /= 1024.0
+
+
+def fmt_clock(stamp):
+    return datetime.fromtimestamp(stamp).strftime("%I:%M %p").lstrip("0")
+
+
+def load_color(pct, accent):
+    """Accent colour that warms to amber and red as the load climbs."""
+    if pct < 65:
+        return accent
+    if pct < 85:
+        return mix_color(accent, HUD_WARN, (pct - 65) / 20.0)
+    return mix_color(HUD_WARN, HUD_BAD, min(1.0, (pct - 85) / 12.0))
+
+
+def build_timeline(events, now):
+    """Segments (start, end, state) for today from the saved events."""
+    midnight = datetime.fromtimestamp(now).replace(
+        hour=0, minute=0, second=0, microsecond=0).timestamp()
+    segs, state, since = [], None, midnight
+    for ev in events:
+        stamp, name = ev[0], ev[1]
+        if name == "resume" and len(ev) > 2:
+            gap_start = max(midnight, ev[2])
+            if state is not None and gap_start > since:
+                segs.append((since, gap_start, state))
+            segs.append((gap_start, stamp, "off"))
+            state, since = "on", stamp
+            continue
+        if state is not None and stamp > since:
+            segs.append((since, stamp, state))
+        elif state is None and stamp > midnight:
+            segs.append((midnight, stamp, "off"))
+        state = "locked" if name == "lock" else "on"
+        since = max(stamp, midnight)
+    if state is not None and now > since:
+        segs.append((since, now, state))
+    return segs
+
+
+SECTORS = [("CPU", "cpu"), ("GPU", "gpu"), ("RAM", "mem"), ("TEMP", "temp"),
+           ("DISK", "disk"), ("NET", "net"), ("POWER", "power"),
+           ("SCREEN", "screen"), ("APPS", "apps"), ("BRAIN", "brain")]
+TITLES = {"cpu": "PROCESSOR", "gpu": "GRAPHICS", "mem": "MEMORY",
+          "temp": "TEMPERATURES", "disk": "STORAGE & DISK", "net": "NETWORK",
+          "power": "POWER & SYSTEM", "screen": "SCREEN TIME",
+          "apps": "APP USAGE", "brain": "OPTIMUS BRAIN",
+          "procs": "TOP PROCESSES"}
+SEG = {"0": "abcdef", "1": "bc", "2": "abged", "3": "abgcd", "4": "fgbc",
+       "5": "afgcd", "6": "afgedc", "7": "abc", "8": "abcdefg",
+       "9": "abcdfg"}
+EXP_RECT = (250, 104, 1420, 872)      # where an expanded panel lands
+
+
+HUD_THEMES = {
+    "Cyan": ("#3fd8ff", "#1d7bff"), "Emerald": ("#2ee6a6", "#0fa968"),
+    "Amber": ("#ffb02e", "#ff7a1a"), "Crimson": ("#ff4d5e", "#c2182b"),
+    "Steel": ("#c9d4e0", "#7f8da0"), "Lime": ("#b6ff3b", "#5fd400"),
+    "Rose": ("#ff5fa2", "#c2185b"), "Violet": ("#8b6cff", "#5b3fd6")}
+HUD_BGS = {"Black": "#03040a", "Pure": "#000000", "Navy": "#040812",
+           "Graphite": "#0b0c0e", "Forest": "#030a07"}
+HUD_FONTS = ["Bahnschrift", "Segoe UI", "Segoe UI Semibold", "Calibri",
+             "Arial", "Tahoma", "Trebuchet MS", "Verdana", "Century Gothic",
+             "Franklin Gothic Medium", "Candara", "Corbel", "DejaVu Sans"]
+HUD_MONOS = ["Cascadia Mono", "Consolas", "Lucida Console", "Courier New",
+             "DejaVu Sans Mono"]
+HUD_DEFAULTS = {"hud_theme": "Cyan", "hud_bgtone": "Black", "hud_font": "",
+                "hud_mono": "", "hud_scale": 1.0, "hud_panel": "brackets",
+                "hud_grid": "hex", "hud_core": "optimus", "hud_rings": "full",
+                "hud_clock": "digital", "hud_particles": 46,
+                "hud_speed": 1.0, "hud_fps": 60, "hud_left": True,
+                "hud_right": True, "hud_bottom": True}
+CUSTOM_RECT = (880, 96, 1010, 880)
+TITLES["custom"] = "CUSTOMISE  -  COLOURS, FONTS, STYLES"
+
+
+def hud_hex(value, fallback):
+    try:
+        if (isinstance(value, str) and len(value) == 7 and value[0] == "#"
+                and int(value[1:], 16) >= 0):
+            return value.lower()
+    except Exception:
+        pass
+    return fallback
+
+
+class _Tagger:
+    """Wraps the canvas so every item made through it carries the tag of
+    the group being drawn (that is what lets one group be redrawn alone)."""
+
+    def __init__(self, canvas):
+        self._cv = canvas
+        self.tag = ""
+
+    def __getattr__(self, name):
+        attr = getattr(self._cv, name)
+        if name.startswith("create_") and self.tag:
+            tag = self.tag
+
+            def make(*args, **kw):
+                kw["tags"] = (tag,)
+                return attr(*args, **kw)
+            return make
+        return attr
+
+
+FRAME = 1.0 / 60.0
+# name, seconds between refreshes, intro delay. One group is refreshed per
+# frame at most, so no frame ever does the whole page's work.
+PAGE_GROUPS = (("top", 1.0, 0.00), ("clock", 0.25, 0.05),
+               ("hero", 0.40, 0.12), ("left", 0.30, 0.24),
+               ("right", 0.30, 0.36), ("bottom", 0.30, 0.48))
+
+
+class HudScreen:
+    """The full-screen Command Deck. The page is split into groups that
+    refresh one at a time, while the moving parts (rings, particles,
+    sweeps, ripples) are canvas items that are only nudged each frame,
+    which is what keeps the motion at a steady 60 frames a second."""
+
+    def __init__(self, root):
+        self.root = root
+        self.win = None
+        self.canvas = None
+        self.c = None
+        self.last_close = 0.0
+        self.rng = 60
+        self.apps_days = 1
+        self.settings_open = False
+        self.focus = {}
+        self.sm = {}
+        self.fonts = {}
+        self.errors = 0
+        self.photos = []
+        self.exp = None
+        self.ripples = []
+        self.flash = {}
+        self.bits = []
+        self.want_expand = None
+        self.gs = {}
+        self.gt = {}
+        self.dirty = set()
+        self.fx = {}
+        self.fx_t = {}
+        self.clicks, self.tips, self.donuts, self.graphs = [], [], {}, []
+        self.hex_cells = []
+        self.timer_set = False
+        self.cfg = {}
+        self.pfill = "#05070b"
+        self.frame_dt = FRAME
+        self.ts = 0.0
+        self.peek_until = 0.0
+        self.font_choices, self.mono_choices = [], []
+
+    def busy(self):
+        return self.win is not None
+
+    # ---------------- window ----------------
+    def open(self, page=None, reason=""):
+        if isinstance(page, str):
+            self.want_expand = page
+        if self.win is not None:
+            if isinstance(page, str):
+                self.expand(page, (960, 540, 2, 2))
+            try:
+                self.win.lift()
+                self.win.focus_force()
+            except Exception:
+                pass
+            return
+        w = self.root.winfo_screenwidth()
+        h = self.root.winfo_screenheight()
+        self.w, self.h = w, h
+        self.s = min(w / 1920.0, h / 1080.0)
+        self.ox = (w - 1920 * self.s) / 2.0
+        self.oy = (h - 1080 * self.s) / 2.0
+        self.load_cfg()
+        try:                              # 1 ms timer ticks = steady frames
+            ctypes.windll.winmm.timeBeginPeriod(1)
+            self.timer_set = True
+        except Exception:
+            self.timer_set = False
+        self.win = tk.Toplevel(self.root)
+        self.win.configure(bg=HUD_BG)
+        self.win.overrideredirect(True)
+        self.win.geometry("%dx%d+0+0" % (w, h))
+        try:
+            self.win.attributes("-topmost", True)
+            self.win.attributes("-alpha", 0.0)
+        except Exception:
+            pass
+        self.canvas = tk.Canvas(self.win, width=w, height=h, bg=HUD_BG,
+                                highlightthickness=0, bd=0)
+        self.canvas.pack()
+        self.c = _Tagger(self.canvas)
+        self.mx = self.my = -1.0
+        self.gs, self.gt, self.dirty = {}, {}, set()
+        self.clicks, self.tips, self.donuts, self.graphs = [], [], {}, []
+        self.sig, self.sig_m = (), (-1.0, -1.0)
+        self.last_cursor = ""
+        self.t0 = self.last_t = time.time()
+        self.next_t = self.t0
+        self.last_input = self.t0
+        self.esc_ready = False
+        self.opaque = False
+        self.lifted = False
+        self.errors = 0
+        self.frame_n = 0
+        self.exp = None
+        self.ripples = []
+        self.flash = {}
+        self.fx_t = {}
+        self.phase = [0.0, 0.0, 0.0]
+        self.shown_flags = {}
+        self.ts = 0.0
+        self.theme_t = self.t0
+        self.make_fonts()
+        self.photos = []
+        self.bg = self.make_background()
+        if self.bg is not None:
+            self.c.tag = "bg"
+            self.c.create_image(0, 0, image=self.bg, anchor="nw")
+            self.c.tag = ""
+        self.bits = self.new_bits()
+        self.snap = self.snapshot()
+        self.snap_t = self.t0
+        self.fx_build()
+        self.canvas.bind("<Motion>", self.on_move)
+        self.canvas.bind("<Button-1>", self.on_click)
+        for widget in (self.win, self.canvas):
+            widget.bind("<Key>", self.on_key)
+        try:
+            self.win.focus_force()
+            self.canvas.focus_set()
+        except Exception:
+            pass
+        if vitals is not None:
+            vitals.touch()
+        self.tick()
+
+    def close(self):
+        win, self.win = self.win, None
+        self.canvas = None
+        self.c = None
+        self.photos = []
+        self.bg = None
+        self.gs, self.gt, self.fx = {}, {}, {}
+        self.exp = None
+        self.last_close = time.time()
+        if self.timer_set:
+            try:
+                ctypes.windll.winmm.timeEndPeriod(1)
+            except Exception:
+                pass
+            self.timer_set = False
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+    def toggle(self):
+        if self.win is None:
+            self.open()
+        else:
+            self.close()
+
+    # ---------------- coordinates & drawing helpers ----------------
+    def px(self, x):
+        return self.ox + x * self.s
+
+    def py(self, y):
+        return self.oy + y * self.s
+
+    def lw(self, w):
+        return max(1, int(round(w * self.s)))
+
+    def L(self, x0, y0, x1, y1, color, w=1, dash=None):
+        self.c.create_line(self.px(x0), self.py(y0), self.px(x1),
+                           self.py(y1), fill=color, width=self.lw(w),
+                           dash=dash)
+
+    def R(self, x, y, w, h, outline, fill="", width=1, stipple=None):
+        kw = {"stipple": stipple} if stipple else {}
+        self.c.create_rectangle(self.px(x), self.py(y), self.px(x + w),
+                                self.py(y + h), outline=outline, fill=fill,
+                                width=self.lw(width), **kw)
+
+    def arc(self, cx, cy, r, start, extent, color, width, dash=None,
+            offset=0):
+        kw = {}
+        if dash:
+            kw = {"dash": dash, "dashoffset": int(offset)}
+        self.c.create_arc(self.px(cx - r), self.py(cy - r), self.px(cx + r),
+                          self.py(cy + r), start=start, extent=extent,
+                          style="arc", outline=color, width=self.lw(width),
+                          **kw)
+
+    def poly(self, pts, outline, fill="", width=1, stipple=None):
+        flat = [self.px(v) if k % 2 == 0 else self.py(v)
+                for k, v in enumerate(pts)]
+        kw = {"stipple": stipple} if stipple else {}
+        self.c.create_polygon(flat, outline=outline, fill=fill,
+                              width=self.lw(width), **kw)
+
+    def mk_arc(self, cx, cy, r, color, width, dash=None, start=0,
+               extent=359.9, hidden=False):
+        kw = {}
+        if dash:
+            kw["dash"] = dash
+        if hidden:
+            kw["state"] = "hidden"
+        return self.c.create_arc(
+            self.px(cx - r), self.py(cy - r), self.px(cx + r),
+            self.py(cy + r), start=start, extent=extent, style="arc",
+            outline=color, width=self.lw(width), **kw)
+
+    def hex_pts(self, cx, cy, r, rot):
+        out = []
+        for k in range(6):
+            a = math.radians(rot + 60 * k)
+            out += [self.px(cx + r * math.cos(a)),
+                    self.py(cy + r * math.sin(a))]
+        return out
+
+    def dim(self, k=0.22):
+        return mix_color(HUD_BG, self.pa, k)
+
+    def palette(self):
+        pa, pb = self.pa, self.pb
+        return [pa, pb, mix_color(pa, "#ffffff", 0.45),
+                mix_color(pa, "#6e6a85", 0.5), mix_color(pb, "#000000", 0.35),
+                "#6e6a85", mix_color(pa, "#000000", 0.4),
+                mix_color(pb, "#6e6a85", 0.6)]
+
+    def inside(self, x, y, w, h):
+        return x <= self.mx <= x + w and y <= self.my <= y + h
+
+    def ease(self, key, target, rate=0.18):
+        old = self.sm.get(key, 0.0)
+        new = old + (target - old) * rate
+        self.sm[key] = new
+        return new
+
+    def shown(self, y):
+        return True
+
+    # ---------------- the moving parts (built once, nudged per frame) ----
+    def fx_panel(self):
+        fx, cv = self.fx, self.canvas
+        cf, co = cv.itemconfigure, cv.coords
+        e = self.exp
+        animating = bool(e) and (e["p"] < 1.0 or e["dir"] < 0)
+        if not animating:
+            if self.shown_flags["x"]:
+                for item in [fx["xdim"], fx["xbox"]] + fx["xbr"]:
+                    cf(item, state="hidden")
+                self.shown_flags["x"] = False
+            return
+        p = 1 - (1 - e["p"]) ** 3
+        fx0, fy0, fw, fh = e["from"]
+        tx, ty, tw, th = self.exp_rect(e)
+        x, y = fx0 + (tx - fx0) * p, fy0 + (ty - fy0) * p
+        w, h = fw + (tw - fw) * p, fh + (th - fh) * p
+        px, py = self.px, self.py
+        if not self.shown_flags["x"]:
+            for item in [fx["xdim"], fx["xbox"]] + fx["xbr"]:
+                cf(item, state="normal")
+            self.shown_flags["x"] = True
+        cf(fx["xdim"], stipple="gray25" if e["p"] > 0.5 else "gray12",
+           state="hidden" if e["id"] == "custom" else "normal")
+        co(fx["xbox"], px(x), py(y), px(x + w), py(y + h))
+        kk = 24
+        i = 0
+        for cx_, cy_, dx, dy in ((x, y, 1, 1), (x + w, y, -1, 1),
+                                 (x, y + h, 1, -1), (x + w, y + h, -1, -1)):
+            co(fx["xbr"][i], px(cx_), py(cy_), px(cx_ + dx * kk), py(cy_))
+            co(fx["xbr"][i + 1], px(cx_), py(cy_), px(cx_),
+               py(cy_ + dy * kk))
+            i += 2
+
+    def fx_ripples(self, now):
+        fx, cv = self.fx, self.canvas
+        self.ripples = [r for r in self.ripples if now - r[2] <= 0.8]
+        used = 0
+        for (o1, o2), (x, y, born) in zip(fx["rip"], self.ripples):
+            kk = (now - born) / 0.8
+            r = 6 + 120 * (1 - (1 - kk) ** 3)
+            r2 = r * 0.55
+            cv.coords(o1, self.px(x - r), self.py(y - r), self.px(x + r),
+                      self.py(y + r))
+            cv.coords(o2, self.px(x - r2), self.py(y - r2), self.px(x + r2),
+                      self.py(y + r2))
+            cv.itemconfigure(o1, state="normal",
+                             outline=mix_color(self.pa, HUD_BG, kk))
+            cv.itemconfigure(o2, state="normal", outline=mix_color(
+                self.pb, HUD_BG, min(1.0, kk * 1.3)))
+            used += 1
+        for o1, o2 in fx["rip"][used:self.shown_flags["rip"]]:
+            cv.itemconfigure(o1, state="hidden")
+            cv.itemconfigure(o2, state="hidden")
+        self.shown_flags["rip"] = used
+
+    def current_tip(self):
+        for name in reversed(self.active_names()):
+            g = self.gs.get(name)
+            if g and g["tips"]:
+                return g["tips"][-1][0]
+        return None
+
+    def fx_tip(self):
+        fx, cv = self.fx, self.canvas
+        lines = self.current_tip() if self.mx >= 0 else None
+        if not lines:
+            if self.shown_flags["tip"]:
+                cv.itemconfigure(fx["tipbox"], state="hidden")
+                for item in fx["tiptxt"]:
+                    cv.itemconfigure(item, state="hidden")
+                self.shown_flags["tip"] = False
+            return
+        lines = lines[:8]
+        width = max(len(s) for s in lines) * 6.6 + 28
+        height = 14 + 20 * len(lines)
+        x = min(self.mx + 18, 1900 - width)
+        y = min(self.my + 18, 1070 - height)
+        cv.coords(fx["tipbox"], self.px(x), self.py(y), self.px(x + width),
+                  self.py(y + height))
+        cv.itemconfigure(fx["tipbox"], state="normal")
+        for i, item in enumerate(fx["tiptxt"]):
+            if i < len(lines):
+                cv.coords(item, self.px(x + 14), self.py(y + 8 + 20 * i + 10))
+                cv.itemconfigure(item, text=lines[i], state="normal",
+                                 fill=self.pa if i == 0 else HUD_TEXT)
+            else:
+                cv.itemconfigure(item, state="hidden")
+        self.shown_flags["tip"] = True
+
+    def load_cfg(self):
+        """Read every look-and-feel choice from the saved settings."""
+        global HUD_BG, HUD_TEXT, HUD_DIM
+        g = settings.get
+        name = g("hud_theme", HUD_DEFAULTS["hud_theme"])
+        pa, pb = HUD_THEMES.get(name, HUD_THEMES["Cyan"])
+        if name == "Custom":
+            pa = hud_hex(g("hud_c1"), pa)
+            pb = hud_hex(g("hud_c2"), pb)
+        HUD_BG = HUD_BGS.get(g("hud_bgtone", "Black"), HUD_BGS["Black"])
+        HUD_TEXT = mix_color("#f2f5f8", pa, 0.06)
+        HUD_DIM = mix_color("#8d97a3", pa, 0.18)
+        self.pa, self.pb = pa, pb
+        self.pfill = mix_color(HUD_BG, "#ffffff", 0.035)
+
+        def pick(key, allowed):
+            v = g(key, HUD_DEFAULTS[key])
+            return v if v in allowed else HUD_DEFAULTS[key]
+        try:
+            scale = max(0.7, min(1.4, float(g("hud_scale", 1.0))))
+        except Exception:
+            scale = 1.0
+        self.cfg = {
+            "theme": name if name in HUD_THEMES or name == "Custom"
+            else "Cyan",
+            "c1": pa, "c2": pb,
+            "bgtone": g("hud_bgtone", "Black"),
+            "font": g("hud_font", ""), "mono": g("hud_mono", ""),
+            "scale": scale,
+            "panel": pick("hud_panel", ("brackets", "box", "glass",
+                                        "minimal")),
+            "grid": pick("hud_grid", ("hex", "square", "dots", "none")),
+            "core": pick("hud_core", ("optimus", "reactor", "radar",
+                                      "readout", "minimal")),
+            "rings": pick("hud_rings", ("full", "minimal", "off")),
+            "clock": pick("hud_clock", ("digital", "plain", "none")),
+            "particles": int(pick("hud_particles", (0, 20, 46, 90))),
+            "speed": float(pick("hud_speed", (0.5, 1.0, 1.6))),
+            "fps": int(pick("hud_fps", (30, 60))),
+            "left": bool(g("hud_left", True)),
+            "right": bool(g("hud_right", True)),
+            "bottom": bool(g("hud_bottom", True)),
+        }
+        self.frame_dt = 1.0 / self.cfg["fps"]
+
+    def new_bits(self):
+        return [[random.uniform(0, 1920), random.uniform(0, 1080),
+                 random.uniform(-6, 6), random.uniform(-9, -2),
+                 random.choice((1, 1, 2)), random.uniform(0, 6.3)]
+                for _ in range(self.cfg["particles"])]
+
+    def apply_style(self):
+        """Re-skin the whole dashboard live after any customise change."""
+        if self.win is None:
+            return
+        self.load_cfg()
+        self.make_fonts()
+        try:
+            self.win.configure(bg=HUD_BG)
+            self.canvas.configure(bg=HUD_BG)
+        except Exception:
+            pass
+        self.photos = []
+        self.bg = self.make_background()
+        self.canvas.delete("bg")
+        if self.bg is not None:
+            self.c.tag = "bg"
+            self.c.create_image(0, 0, image=self.bg, anchor="nw")
+            self.c.tag = ""
+            self.canvas.tag_lower("bg")
+        self.bits = self.new_bits()
+        self.fx_build()
+        self.mark_all()
+
+    def set_opts(self, **opts):
+        for key, value in opts.items():
+            save_setting(key, value)
+        self.apply_style()
+
+    def make_fonts(self):
+        try:
+            import tkinter.font as tkfont
+            names = set(tkfont.families(self.root))
+        except Exception:
+            names = set()
+        pick = lambda options, fallback: next(
+            (n for n in options if n in names), fallback)
+        want_d = self.cfg.get("font") if self.cfg else ""
+        want_m = self.cfg.get("mono") if self.cfg else ""
+        self.fam_d = want_d if want_d in names else pick(
+            ("Bahnschrift", "Segoe UI Semibold", "Segoe UI", "DejaVu Sans"),
+            "Helvetica")
+        self.fam_m = want_m if want_m in names else pick(
+            ("Cascadia Mono", "Consolas", "DejaVu Sans Mono"), "Courier")
+        self.font_choices = [n for n in HUD_FONTS if n in names] or [
+            self.fam_d]
+        self.mono_choices = [n for n in HUD_MONOS if n in names] or [
+            self.fam_m]
+        self.fonts = {}
+
+    def font(self, size, kind="d"):
+        key = (int(size * 10), kind)
+        f = self.fonts.get(key)
+        if f is None:
+            px_size = -max(8, int(round(
+                size * 0.88 * self.cfg["scale"] * self.s)))
+            if kind == "m":
+                f = (self.fam_m, px_size)
+            elif kind == "b":
+                f = (self.fam_d, px_size, "bold")
+            else:
+                f = (self.fam_d, px_size)
+            self.fonts[key] = f
+        return f
+
+    def txt(self, x, y, text, size=13, color=None, anchor="w", kind="d"):
+        self.c.create_text(self.px(x), self.py(y), text=text,
+                           fill=color or HUD_TEXT, anchor=anchor,
+                           font=self.font(size, kind))
+
+    def make_background(self):
+        """Base colour, soft glow and the chosen lattice (hex, square,
+        dots or none)."""
+        try:
+            from PIL import Image, ImageDraw, ImageTk
+            w, h = self.w, self.h
+            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+            cx, cy = self.px(960), self.py(556)
+            r = np.hypot(xx - cx, yy - cy) / (self.s * 640.0)
+            glow = np.clip(1.0 - r, 0, 1) ** 2
+            accent = np.array([int(self.pa[i:i + 2], 16) for i in (1, 3, 5)],
+                              np.float32)
+            base = np.array([int(HUD_BG[i:i + 2], 16) for i in (1, 3, 5)],
+                            np.float32)
+            img = base + glow[..., None] * (accent * 0.14)
+            vig = np.hypot((xx - w / 2) / (w / 2), (yy - h / 2) / (h / 2))
+            img *= (1.0 - 0.32 * np.clip(vig - 0.45, 0, 1))[..., None]
+            img[::3, :, :] *= 0.96
+            out = Image.fromarray(np.clip(img, 0, 255).astype(np.uint8))
+            draw = ImageDraw.Draw(out)
+            style = self.cfg["grid"]
+            line = tuple(int(base[i] + accent[i] * 0.12) for i in range(3))
+            self.hex_cells = []
+            hr = 38.0
+            if style == "hex":
+                dx, dy = 1.5 * hr, math.sqrt(3) * hr
+                cells = []
+                for i in range(-1, int(1920 / dx) + 2):
+                    for j in range(-1, int(1080 / dy) + 2):
+                        hx = i * dx
+                        hy = j * dy + (dy / 2 if i % 2 else 0)
+                        pts = [(self.px(hx + hr * math.cos(
+                            math.radians(60 * k))), self.py(hy + hr * math.sin(
+                                math.radians(60 * k)))) for k in range(6)]
+                        draw.line(pts + [pts[0]], fill=line, width=1)
+                        if 0 < hx < 1920 and 0 < hy < 1080:
+                            cells.append((hx, hy))
+                rnd = random.Random(7)
+                pool = [c_ for c_ in cells if 600 < c_[0] < 1320 and (
+                    c_[1] < 190 or c_[1] > 900 or abs(c_[0] - 960) > 400)]
+                self.hex_cells = rnd.sample(pool, min(12, len(pool)))
+            elif style == "square":
+                for gx in range(0, 1921, 48):
+                    draw.line([(self.px(gx), 0), (self.px(gx), h)],
+                              fill=line, width=1)
+                for gy in range(0, 1081, 48):
+                    draw.line([(0, self.py(gy)), (w, self.py(gy))],
+                              fill=line, width=1)
+            elif style == "dots":
+                dot = tuple(int(base[i] + accent[i] * 0.3) for i in range(3))
+                for gx in range(0, 1921, 40):
+                    for gy in range(0, 1081, 40):
+                        X, Y = self.px(gx), self.py(gy)
+                        draw.rectangle([X - 1, Y - 1, X, Y], fill=dot)
+            self.hex_r = hr
+            photo = ImageTk.PhotoImage(out)
+            self.photos.append(photo)
+            return photo
+        except Exception as error:
+            print("Dashboard background skipped:", error)
+            self.hex_cells = []
+            return None
+
+    def fx_build(self):
+        cv, c = self.canvas, self.c
+        for tag in ("fxb", "fxf", "expfx", "fxtop"):
+            cv.delete(tag)
+        fx = self.fx = {}
+        cfg = self.cfg
+        pa, pb = self.pa, self.pb
+        cx, cy = 960, 556
+        full = cfg["rings"] == "full"
+        some = cfg["rings"] in ("full", "minimal")
+        # --- behind the tiles
+        c.tag = "fxb"
+        fx["bits"] = [c.create_oval(0, 0, 1, 1, fill=HUD_BG, outline="")
+                      for _ in self.bits]
+        fx["scan"] = [c.create_line(0, 0, 1, 1, fill=self.dim(a), width=1)
+                      for a in (0.22, 0.12, 0.06)] if full else []
+        fx["bgarcs"] = []
+        if full:
+            for r, sp, ext in ((410, 6, 50), (440, -4, 80), (470, 3, 30)):
+                for j in range(3):
+                    fx["bgarcs"].append((self.mk_arc(
+                        cx, cy, r, self.dim(0.14), 1, extent=ext), sp,
+                        j * 120))
+        fx["cells"] = []
+        for k, (hx, hy) in enumerate(self.hex_cells):
+            item = c.create_polygon(
+                self.hex_pts(hx, hy, getattr(self, "hex_r", 38.0), 0),
+                outline=self.dim(0.1), fill="", width=self.lw(1))
+            fx["cells"].append((item, k * 1.7))
+        # --- in front of the tiles: the core
+        c.tag = "fxf"
+        fx["ring_a"] = [self.mk_arc(cx, cy, 352, self.dim(0.55), 2,
+                                    extent=60) for _ in range(2)] \
+            if some else []
+        fx["ring_b"] = [self.mk_arc(cx, cy, 344, pb, 3, extent=18)
+                        for _ in range(2)] if full else []
+        gap = max(4, int(round(43.7 * self.s)) - 2)
+        fx["ticks"] = self.mk_arc(cx, cy, 334, self.dim(0.5), 6,
+                                  dash=(2, gap)) if full else None
+        fx["secs"] = []
+        for i in range(len(SECTORS)):
+            a0, a1 = i * 36 + 1.6, (i + 1) * 36 - 1.6
+            fx["secs"].append((self.mk_arc(cx, cy, 269, pa, 3,
+                                           start=90 - a0 - 3, extent=-1,
+                                           hidden=True), a0, a1))
+        fx["loads"] = []
+        for idx, (r, direction) in enumerate(((240, 1.0), (224, -1.0),
+                                              (208, 0.6))):
+            base = self.mk_arc(cx, cy, r, self.dim(0.16), 6, dash=(1, 4))
+            live = self.mk_arc(cx, cy, r, pa, 6, dash=(1, 4), extent=40)
+            fx["loads"].append((base, live, direction))
+        fx["r190"] = self.mk_arc(cx, cy, 190, mix_color(pa, "#ffffff", 0.6),
+                                 3, dash=(1, 5)) if full else None
+        if some:
+            self.mk_arc(cx, cy, 176, self.dim(0.35), 1)
+        fx["pulse"] = self.mk_arc(cx, cy, 150, self.dim(0.2), 1) \
+            if full else None
+        fx["core"] = [self.mk_arc(cx, cy, 120, pa, 2, extent=100)
+                      for _ in range(2)] if full else []
+        self.build_core(cx, cy)
+        fx["sweep"] = c.create_line(0, 0, 1, 1, fill=pa, width=self.lw(2),
+                                    state="hidden")
+        fx["intro"] = c.create_line(0, 0, 1, 1, fill=pa, width=self.lw(2))
+        # --- the panel that grows out of a tile
+        c.tag = "expfx"
+        fx["xdim"] = c.create_rectangle(0, 0, self.w, self.h, fill="#000000",
+                                        outline="", stipple="gray12",
+                                        state="hidden")
+        fx["xbox"] = c.create_rectangle(0, 0, 1, 1, outline=pa,
+                                        fill=self.pfill, width=self.lw(2),
+                                        state="hidden")
+        fx["xbr"] = [c.create_line(0, 0, 1, 1, fill=pa, width=self.lw(3),
+                                   state="hidden") for _ in range(8)]
+        # --- ripples and tooltips ride on top of everything
+        c.tag = "fxtop"
+        fx["rip"] = [(c.create_oval(0, 0, 1, 1, outline=pa,
+                                    width=self.lw(2), state="hidden"),
+                      c.create_oval(0, 0, 1, 1, outline=pb,
+                                    width=self.lw(1), state="hidden"))
+                     for _ in range(6)]
+        fx["tipbox"] = c.create_rectangle(0, 0, 1, 1, outline=pa,
+                                          fill=self.pfill, state="hidden")
+        fx["tiptxt"] = [c.create_text(0, 0, anchor="w", text="",
+                                      font=self.font(12, "m"),
+                                      fill=HUD_TEXT, state="hidden")
+                        for _ in range(8)]
+        c.tag = ""
+        cv.tag_lower("fxb")
+        cv.tag_lower("bg")
+        self.shown_flags = {"x": False, "tip": False, "rip": 0,
+                            "sweep": True, "intro": True}
+
+    def build_core(self, cx, cy):
+        """The centre piece, in whichever style was picked."""
+        c, fx, s = self.c, self.fx, self.s
+        pa, pb = self.pa, self.pb
+        white = mix_color(pa, "#ffffff", 0.6)
+        style = self.cfg["core"]
+        k = fx["core_items"] = {}
+        d = lambda n: max(1, int(n * s))
+        if style == "optimus":
+            k["hex_out"] = c.create_polygon(
+                self.hex_pts(cx, cy, 74, 30), outline=pa, fill="",
+                width=self.lw(2))
+            k["hex_in"] = c.create_polygon(
+                self.hex_pts(cx, cy, 52, 0), outline=pb, fill="",
+                width=self.lw(1))
+            k["spokes"] = [c.create_line(0, 0, 1, 1, fill=self.dim(0.5),
+                                         width=self.lw(1))
+                           for _ in range(3)]
+            for j in range(6):
+                a = math.radians(30 + 60 * j)
+                nx, ny = cx + 74 * math.cos(a), cy + 74 * math.sin(a)
+                r = 3.2 * s
+                c.create_oval(self.px(nx) - r, self.py(ny) - r,
+                              self.px(nx) + r, self.py(ny) + r, fill=pb,
+                              outline="")
+            k["oring"] = self.mk_arc(cx, cy, 27, white, 3, extent=300)
+        elif style == "reactor":
+            k["r88"] = self.mk_arc(cx, cy, 88, pa, 9,
+                                   dash=(d(18), d(10)))
+            k["r64"] = self.mk_arc(cx, cy, 64, pb, 6, dash=(d(8), d(8)))
+            k["r40"] = self.mk_arc(cx, cy, 40, white, 3, extent=300)
+            k["spokes"] = [c.create_line(0, 0, 1, 1, fill=self.dim(0.5),
+                                         width=self.lw(2)) for _ in range(8)]
+        elif style == "radar":
+            for r in (34, 67, 100):
+                self.mk_arc(cx, cy, r, self.dim(0.35), 1)
+            c.create_line(self.px(cx - 100), self.py(cy), self.px(cx + 100),
+                          self.py(cy), fill=self.dim(0.3), width=1)
+            c.create_line(self.px(cx), self.py(cy - 100), self.px(cx),
+                          self.py(cy + 100), fill=self.dim(0.3), width=1)
+            k["trail"] = [c.create_line(0, 0, 1, 1, width=self.lw(2),
+                                        fill=mix_color(HUD_BG, pa, f))
+                          for f in (1.0, 0.6, 0.35, 0.18)]
+            k["blips"] = []
+            rnd = random.Random(3)
+            for j in range(6):
+                a = rnd.uniform(0, 6.28)
+                rr = rnd.uniform(25, 92)
+                k["blips"].append((c.create_oval(0, 0, 1, 1, fill=pb,
+                                                 outline=""),
+                                   cx + rr * math.cos(a),
+                                   cy + rr * math.sin(a), a))
+        elif style == "readout":
+            k["ring"] = self.mk_arc(cx, cy, 98, self.dim(0.4), 2,
+                                    dash=(d(3), d(7)))
+            k["live"] = self.mk_arc(cx, cy, 80, pa, 6, start=90, extent=-10)
+            k["spin"] = self.mk_arc(cx, cy, 64, pb, 2, extent=220)
+            k["big"] = c.create_text(self.px(cx), self.py(cy - 4),
+                                     text="0%", fill=HUD_TEXT,
+                                     font=self.font(34, "b"))
+            c.create_text(self.px(cx), self.py(cy + 32), text="CPU LOAD",
+                          fill=HUD_DIM, font=self.font(8, "b"))
+        else:  # minimal
+            k["ring"] = self.mk_arc(cx, cy, 100, pa, 2, extent=320)
+        k["dot"] = c.create_oval(0, 0, 1, 1, fill=pa, outline="")
+
+    def core_update(self, t, dt, pulse):
+        k = self.fx["core_items"]
+        style = self.cfg["core"]
+        cx, cy = 960, 556
+        px, py = self.px, self.py
+        cf, co = self.canvas.itemconfigure, self.canvas.coords
+        rr = 6 + 2 * pulse
+        if style == "optimus":
+            co(k["hex_in"], *self.hex_pts(cx, cy, 52, t * 14))
+            for j, item in enumerate(k["spokes"]):
+                a = math.radians(t * 14 + 120 * j)
+                co(item, px(cx), py(cy), px(cx + 52 * math.cos(a)),
+                   py(cy + 52 * math.sin(a)))
+            cf(k["oring"], start=-t * 55)
+        elif style == "reactor":
+            cf(k["r88"], dashoffset=int(t * 30 * self.s))
+            cf(k["r64"], dashoffset=int(-t * 26 * self.s))
+            cf(k["r40"], start=t * 70)
+            for j, item in enumerate(k["spokes"]):
+                a = math.radians(t * 20 + 45 * j)
+                co(item, px(cx + 42 * math.cos(a)), py(cy + 42 * math.sin(a)),
+                   px(cx + 62 * math.cos(a)), py(cy + 62 * math.sin(a)))
+            rr = 9 + 3 * pulse
+        elif style == "radar":
+            ang = t * 90
+            for j, item in enumerate(k["trail"]):
+                a = math.radians(ang - 7 * j)
+                co(item, px(cx), py(cy), px(cx + 100 * math.cos(a)),
+                   py(cy + 100 * math.sin(a)))
+            for item, bx, by, ba in k["blips"]:
+                diff = (ang - math.degrees(ba)) % 360.0
+                size = (1.5 + 4.0 * max(0.0, 1 - diff / 120.0)) * self.s
+                co(item, px(bx) - size, py(by) - size, px(bx) + size,
+                   py(by) + size)
+            rr = 3
+        elif style == "readout":
+            cpu = self.sm.get("ldcpu", 0.0)
+            cf(k["ring"], dashoffset=int(t * 14 * self.s))
+            cf(k["live"], extent=-max(1.0, 3.59 * min(100.0, cpu)),
+               outline=load_color(cpu, self.pa))
+            cf(k["spin"], start=t * 50)
+            shown = "%d%%" % round(cpu)
+            if shown != self.sm.get("_rd"):
+                self.sm["_rd"] = shown
+                cf(k["big"], text=shown)
+            rr = 0
+        else:
+            cf(k["ring"], start=-t * 60)
+        if rr > 0:
+            co(k["dot"], px(cx - rr), py(cy - rr), px(cx + rr), py(cy + rr))
+            cf(k["dot"], state="normal")
+        else:
+            cf(k["dot"], state="hidden")
+
+    def fx_update(self, t, dt, now):
+        fx, cv = self.fx, self.canvas
+        cf, co = cv.itemconfigure, cv.coords
+        px, py, s = self.px, self.py, self.s
+        pa, pb = self.pa, self.pb
+        cx, cy = 960, 556
+        real_t = t
+        self.ts += dt * self.cfg["speed"]
+        t = self.ts
+        dts = dt * self.cfg["speed"]
+        k = 1.0 - math.exp(-dt * 7.0)
+        self.frame_n += 1
+        recolor = (self.frame_n % 3 == 0)
+        for item, b in zip(fx["bits"], self.bits):
+            b[0] = (b[0] + b[2] * dts) % 1920
+            b[1] = (b[1] + b[3] * dts) % 1080
+            r = b[4] * s
+            x, y = px(b[0]), py(b[1])
+            co(item, x - r, y - r, x + r, y + r)
+            if recolor:
+                cf(item, fill=mix_color(
+                    HUD_BG, pb, (0.35 + 0.35 * math.sin(t * 1.3 + b[5]))
+                    * 0.7))
+        sy = 100 + (t * 110) % 900
+        for i, item in enumerate(fx["scan"]):
+            co(item, px(40), py(sy - 7 * i), px(1880), py(sy - 7 * i))
+        for item, sp, off in fx["bgarcs"]:
+            cf(item, start=t * sp + off)
+        if self.frame_n % 2 == 0:
+            for item, ph in fx["cells"]:
+                g = 0.5 + 0.5 * math.sin(t * 0.8 + ph)
+                cf(item, outline=mix_color(self.dim(0.07), pa,
+                                           (g ** 3) * 0.75))
+        if fx["ring_a"]:
+            cf(fx["ring_a"][0], start=14 * t)
+            cf(fx["ring_a"][1], start=14 * t + 180)
+        if fx["ring_b"]:
+            cf(fx["ring_b"][0], start=-22 * t)
+            cf(fx["ring_b"][1], start=-22 * t + 180)
+        if fx["ticks"]:
+            cf(fx["ticks"], dashoffset=int(t * 17 * s))
+        for i, (label, key) in enumerate(SECTORS):
+            item, a0, a1 = fx["secs"][i]
+            cur = self.sm.get("sec" + key, 0.0)
+            new = cur + (self.fx_t.get("sec" + key, 0.0) - cur) * k
+            self.sm["sec" + key] = new
+            sweep = (a1 - a0 - 6) * max(0.0, min(100.0, new)) / 100.0
+            if sweep > 0.3:
+                cf(item, state="normal", extent=-sweep,
+                   outline=load_color(new, pa))
+            else:
+                cf(item, state="hidden")
+        for idx, (name, (base, live, direction)) in enumerate(
+                zip(("cpu", "gpu", "ram"), fx["loads"])):
+            cur = self.sm.get("ld" + name, 0.0)
+            val = cur + (self.fx_t.get(name, 0.0) - cur) * k
+            self.sm["ld" + name] = val
+            self.phase[idx] += dts * (28 + val * 0.9) * direction
+            span = 25 + 3.2 * max(0.0, min(100.0, val))
+            off = int(t * 8 * direction * s)
+            cf(base, dashoffset=off)
+            cf(live, start=(self.phase[idx] + idx * 70) % 360,
+               extent=-span if direction < 0 else span, dashoffset=off,
+               outline=load_color(val, pa if idx != 2 else pb))
+        if fx["r190"]:
+            cf(fx["r190"], dashoffset=int(-t * 40 * s))
+        pulse = 0.5 + 0.5 * math.sin(t * 2.2)
+        if fx["pulse"]:
+            r = 150 + 4 * pulse
+            co(fx["pulse"], px(cx - r), py(cy - r), px(cx + r), py(cy + r))
+            cf(fx["pulse"], outline=mix_color(self.dim(0.2), pa,
+                                              pulse * 0.5))
+        if fx["core"]:
+            cf(fx["core"][0], start=t * 60)
+            cf(fx["core"][1], start=t * 60 + 180)
+        self.core_update(t, dt, pulse)
+        sx = (t * 500) % 2400 - 240
+        if self.cfg["rings"] != "off" and sx + 220 > 40 and sx < 1880:
+            co(fx["sweep"], px(max(40, sx)), py(78), px(min(1880, sx + 220)),
+               py(78))
+            if not self.shown_flags["sweep"]:
+                cf(fx["sweep"], state="normal")
+                self.shown_flags["sweep"] = True
+        elif self.shown_flags["sweep"]:
+            cf(fx["sweep"], state="hidden")
+            self.shown_flags["sweep"] = False
+        if real_t < 1.05:
+            yy = py(real_t * 1100)
+            co(fx["intro"], 0, yy, self.w, yy)
+        elif self.shown_flags["intro"]:
+            cf(fx["intro"], state="hidden")
+            self.shown_flags["intro"] = False
+        self.fx_panel()
+        self.fx_ripples(now)
+        self.fx_tip()
+
+    def exp_rect(self, e=None):
+        e = e or self.exp
+        return CUSTOM_RECT if (e and e["id"] == "custom") else EXP_RECT
+
+    # ---------------- the customise panel ----------------
+    def label(self, x, y, text):
+        self.txt(x, y, text, 9, HUD_DIM, "w", "b")
+
+    def chips(self, x, y, options, current, key, maxw=450, size=9, h=28):
+        """A wrapping row of option buttons. Returns the y below it."""
+        cx_, cy_ = x, y
+        for text, value in options:
+            wid = max(54, len(text) * 7 + 24)
+            if cx_ + wid > x + maxw:
+                cx_, cy_ = x, cy_ + h + 6
+            self.button(cx_, cy_, wid, h, text,
+                        (lambda k=key, v=value: self.set_opts(**{k: v})),
+                        active=(current == value), size=size)
+            cx_ += wid + 6
+        return cy_ + h + 16
+
+    def swatches(self, x, y, current, which):
+        hues = 16
+        rows = []
+        import colorsys
+        for sat, val in ((0.85, 1.0), (0.6, 0.72)):
+            rows.append(["#%02x%02x%02x" % tuple(int(255 * c_) for c_ in
+                         colorsys.hsv_to_rgb(i / float(hues), sat, val))
+                         for i in range(hues)])
+        rows.append(["#%02x%02x%02x" % ((v,) * 3) for v in
+                     (255, 232, 210, 188, 166, 144, 122, 100, 80, 62, 46,
+                      32)])
+        for r, row in enumerate(rows):
+            for i, col in enumerate(row):
+                sx, sy = x + i * 28, y + r * 28
+                on = (current.lower() == col)
+                self.R(sx, sy, 24, 24, HUD_TEXT if on else HUD_BG, col,
+                       2 if on else 1)
+                self.clicks.append((sx, sy, 24, 24, (
+                    lambda c_=col, w_=which: self.set_opts(
+                        hud_theme="Custom", **{w_: c_}))))
+        return y + 3 * 28 + 14
+
+    def cycle(self, x, y, names, current, key, shown=None):
+        """< name > picker for fonts."""
+        if not names:
+            return y + 50
+        idx = names.index(current) if current in names else 0
+        label = (shown or current or names[0])
+        self.button(x, y, 34, 30, "<", (lambda k=key, v=names[
+            (idx - 1) % len(names)]: self.set_opts(**{k: v})), size=11)
+        self.txt(x + 52, y + 15, label, 12, HUD_TEXT, "w", "b")
+        self.button(x + 380, y, 34, 30, ">", (lambda k=key, v=names[
+            (idx + 1) % len(names)]: self.set_opts(**{k: v})), size=11)
+        return y + 50
+
+    def detail_custom(self, x, y, w, h, snap):
+        cfg = self.cfg
+        lx, rx = x + 30, x + 520
+        yy = y + 76
+        self.label(lx, yy, "COLOUR THEME")
+        names = list(HUD_THEMES) + ["Custom"]
+        yy = self.chips(lx, yy + 20, [(n.upper(), n) for n in names],
+                        cfg["theme"], "hud_theme")
+        self.label(lx, yy, "MAIN COLOUR  (click a swatch for a custom theme)")
+        yy = self.swatches(lx, yy + 20, cfg["c1"], "hud_c1")
+        self.label(lx, yy, "SECOND COLOUR")
+        yy = self.swatches(lx, yy + 20, cfg["c2"], "hud_c2")
+        self.label(lx, yy, "BACKGROUND")
+        yy = self.chips(lx, yy + 20, [(n.upper(), n) for n in HUD_BGS],
+                        cfg["bgtone"], "hud_bgtone")
+        self.label(lx, yy, "FONT")
+        yy = self.cycle(lx, yy + 18, self.font_choices, self.fam_d,
+                        "hud_font")
+        self.label(lx, yy - 14, "NUMBER / CODE FONT")
+        yy = self.cycle(lx, yy + 4, self.mono_choices, self.fam_m,
+                        "hud_mono")
+        self.label(lx, yy - 14, "TEXT SIZE")
+        sc = cfg["scale"]
+        self.button(lx, yy + 4, 34, 30, "-", (lambda: self.set_opts(
+            hud_scale=round(max(0.7, sc - 0.05), 2))), size=12)
+        self.txt(lx + 52, yy + 19, "%d%%" % round(sc * 100), 12, HUD_TEXT,
+                 "w", "b")
+        self.button(lx + 380, yy + 4, 34, 30, "+", (lambda: self.set_opts(
+            hud_scale=round(min(1.4, sc + 0.05), 2))), size=12)
+        # ---- right column
+        yy = y + 76
+        for title, key, options in (
+                ("PANEL STYLE", "hud_panel", [
+                    ("BRACKETS", "brackets"), ("BOX", "box"),
+                    ("GLASS", "glass"), ("MINIMAL", "minimal")]),
+                ("BACKGROUND GRID", "hud_grid", [
+                    ("HEX", "hex"), ("SQUARE", "square"), ("DOTS", "dots"),
+                    ("NONE", "none")]),
+                ("SPINNING CORE", "hud_core", [
+                    ("OPTIMUS", "optimus"), ("REACTOR", "reactor"),
+                    ("RADAR", "radar"), ("READOUT", "readout"),
+                    ("MINIMAL", "minimal")]),
+                ("RINGS & EFFECTS", "hud_rings", [
+                    ("FULL", "full"), ("MINIMAL", "minimal"),
+                    ("OFF", "off")]),
+                ("CLOCK", "hud_clock", [
+                    ("DIGITAL", "digital"), ("PLAIN", "plain"),
+                    ("HIDDEN", "none")]),
+                ("PARTICLES", "hud_particles", [
+                    ("OFF", 0), ("FEW", 20), ("NORMAL", 46), ("MANY", 90)]),
+                ("ANIMATION SPEED", "hud_speed", [
+                    ("SLOW", 0.5), ("NORMAL", 1.0), ("FAST", 1.6)]),
+                ("FRAME RATE", "hud_fps", [("30 FPS", 30), ("60 FPS", 60)])):
+            self.label(rx, yy, title)
+            yy = self.chips(rx, yy + 18, options, cfg[key[4:]], key,
+                            maxw=470)
+        self.label(rx, yy, "SHOW")
+        yy += 18
+        for i, (text, key) in enumerate((("LEFT", "hud_left"),
+                                         ("RIGHT", "hud_right"),
+                                         ("BOTTOM", "hud_bottom"))):
+            on = bool(cfg[key[4:]])
+            self.button(rx + i * 110, yy, 102, 28, text + (" ON" if on
+                                                           else " OFF"),
+                        (lambda k=key, v=not on: self.set_opts(**{k: v})),
+                        active=on, size=9)
+        yy += 48
+        self.button(rx, yy, 200, 32, "RESET TO DEFAULT",
+                    self.reset_style, size=10)
+        self.button(rx + 214, yy, 200, 32, "PEEK AT DASHBOARD", self.peek,
+                    size=10, tip="Hide this panel for 5 seconds")
+        self.txt(rx, yy + 52, "Changes apply instantly and are saved.", 9,
+                 HUD_DIM)
+
+    def peek(self):
+        self.peek_until = time.time() + 5.0
+        self.dirty.add("exp")
+
+    def unpeek(self):
+        self.peek_until = 0.0
+        self.dirty.add("exp")
+
+    def reset_style(self):
+        for key, value in HUD_DEFAULTS.items():
+            save_setting(key, value)
+        save_setting("hud_c1", None)
+        save_setting("hud_c2", None)
+        self.apply_style()
+
+
+    def chip(self, x, y, label, value, color=None):
+        self.txt(x, y - 12, label, 10, HUD_DIM)
+        self.txt(x, y + 6, value, 15, color, "w", "b")
+
+    def tile(self, key, x, y, w, h, title, right=None):
+        """A compact, clickable panel. Returns False until the intro scan
+        line has reached it."""
+        if not self.shown(y):
+            return False
+        hot = self.inside(x, y, w, h)
+        glow = max(0.0, 1.0 - (time.time() - self.flash.get(key, 0)) / 0.5)
+        style = self.cfg.get("panel", "brackets")
+        if style == "glass":
+            self.R(x, y, w, h, "", self.pfill, 0)
+        if hot or glow > 0:
+            self.R(x, y, w, h, "", self.pa, 0, "gray12" if glow < 0.5
+                   else "gray25")
+        if style in ("brackets", "box", "glass"):
+            self.R(x, y, w, h, self.pa if hot else self.dim(0.4))
+        k = 16
+        if style == "brackets":
+            for cx_, cy_, dx, dy in ((x, y, 1, 1), (x + w, y, -1, 1),
+                                     (x, y + h, 1, -1),
+                                     (x + w, y + h, -1, -1)):
+                self.L(cx_, cy_, cx_ + dx * k, cy_, self.pa, 2)
+                self.L(cx_, cy_, cx_, cy_ + dy * k, self.pa, 2)
+        elif style == "minimal":
+            self.L(x, y + h, x + w, y + h, self.pa if hot else self.dim(0.3),
+                   1)
+            self.L(x, y, x + 24, y, self.pa, 2)
+        self.txt(x + 18, y + 18, title, 12, self.pa, kind="b")
+        self.L(x + 18, y + 34, x + w - 40, y + 34, self.dim(0.28))
+        if right:
+            self.txt(x + w - 44, y + 18, right, 10, HUD_DIM, "e")
+        bx, by = x + w - 26, y + 18        # the little expand mark
+        mark = self.pa if hot else HUD_DIM
+        self.L(bx - 5, by - 5, bx + 5, by - 5, mark, 1)
+        self.L(bx + 5, by - 5, bx + 5, by + 5, mark, 1)
+        self.L(bx - 5, by + 5, bx + 5, by - 5, mark, 1)
+        self.clicks.append((x, y, w, h, (lambda k=key, r=(x, y, w, h):
+                                         self.expand(k, r))))
+        if hot:
+            self.hover_key = key
+        return True
+
+    def button(self, x, y, w, h, label, fn, active=False, tip=None,
+               size=11):
+        hot = self.inside(x, y, w, h)
+        edge = self.pa if (active or hot) else self.dim(0.45)
+        fill = (self.dim(0.26) if active else self.dim(0.12) if hot else "")
+        self.R(x, y, w, h, edge, fill)
+        self.txt(x + w / 2, y + h / 2, label, size,
+                 HUD_TEXT if (active or hot) else HUD_DIM, "center", "b")
+        self.clicks.append((x, y, w, h, fn))
+        if hot and tip:
+            self.tips.append(([tip], self.mx, self.my))
+
+    def graph(self, x, y, w, h, series, ymax=100.0, unit="%", secs=60,
+              fmt=None):
+        """Line graph. series: [(values, colour, name), ...]; newest right."""
+        fmt = fmt or (lambda v: "%.0f%s" % (v, unit))
+        gstep = w / float(max(1, secs - 1))
+        self.graphs.append((x, y, w, h, lambda mx, my, g=gstep, x1=x + w:
+                            int(round((mx - x1) / g))))
+        for i in range(1, 4):
+            yy = y + h * i / 4.0
+            self.L(x, yy, x + w, yy, self.dim(0.16), 1, (2, 5))
+        self.L(x, y + h, x + w, y + h, self.dim(0.4))
+        step = w / float(max(1, secs - 1))
+        hover_i = None
+        if self.inside(x, y, w, h):
+            hover_i = int(round((self.mx - (x + w)) / step))
+        tip_lines = []
+        for values, color, name in series:
+            vals = list(values)[-secs:]
+            n = len(vals)
+            if n < 2:
+                continue
+            pts = []
+            for i, v in enumerate(vals):
+                pts += [x + w - (n - 1 - i) * step,
+                        y + h - max(0.0, min(1.0, v / ymax)) * h]
+            poly = [pts[0], y + h] + pts + [pts[-2], y + h]
+            self.c.create_polygon(
+                [self.px(v) if k % 2 == 0 else self.py(v)
+                 for k, v in enumerate(poly)],
+                fill=mix_color(HUD_BG, color, 0.6), stipple="gray12",
+                outline="")
+            self.c.create_line(
+                [self.px(v) if k % 2 == 0 else self.py(v)
+                 for k, v in enumerate(pts)],
+                fill=color, width=self.lw(2), joinstyle="round")
+            self.c.create_oval(self.px(pts[-2]) - 3, self.py(pts[-1]) - 3,
+                               self.px(pts[-2]) + 3, self.py(pts[-1]) + 3,
+                               fill=color, outline="")
+            if hover_i is not None:
+                idx = n - 1 + hover_i
+                if 0 <= idx < n:
+                    tip_lines.append("%s  %s" % (name, fmt(vals[idx])))
+        if hover_i is not None and tip_lines:
+            hx = x + w + hover_i * step
+            self.L(hx, y, hx, y + h, self.pa, 1, (3, 3))
+            ago = -hover_i
+            tip_lines.insert(0, "%ds ago" % ago if ago else "now")
+            self.tips.append((tip_lines, self.mx, self.my))
+
+    def donut(self, key, cx, cy, r, th, slices, big, small="", bsize=24):
+        """Pie/donut chart. slices: [(label, value, colour, detail)]."""
+        total = sum(max(0.0, s[1]) for s in slices)
+        self.arc(cx, cy, r, 0, 359.9, self.dim(0.16), th)
+        sel = self.focus.get(key)
+        hover = None
+        dx, dy = self.mx - cx, self.my - cy
+        dist = math.hypot(dx, dy)
+        ang_mouse = math.degrees(math.atan2(dx, -dy)) % 360.0
+        spans, cum = [], 0.0
+        for i, (label, value, color, detail) in enumerate(slices):
+            sweep = 360.0 * max(0.0, value) / total if total > 0 else 0.0
+            spans.append((cum, cum + sweep, i))
+            cum += sweep
+        if r - th * 0.8 <= dist <= r + th * 0.8:
+            for a0, a1, i in spans:
+                if a0 <= ang_mouse < a1:
+                    hover = i
+        for a0, a1, i in spans:
+            sweep = a1 - a0
+            if sweep <= 0.2:
+                continue
+            label, value, color, detail = slices[i]
+            hot = (i == hover) or (i == sel)
+            gap = 1.6 if len(slices) > 1 and sweep > 3 else 0
+            self.arc(cx, cy, r + (5 if hot else 0), 90 - a0 - gap / 2,
+                     -(sweep - gap), color if hot else mix_color(
+                         HUD_BG, color, 0.85), th + (6 if hot else 0))
+        self.donuts[key] = (cx, cy, r, th, spans)
+        if sel is not None and sel < len(slices):
+            label, value, color, detail = slices[sel]
+            self.txt(cx, cy - 6, detail or label, bsize - 2, color,
+                     "center", "b")
+            self.txt(cx, cy + bsize - 2, label.upper()[:14], 10, HUD_DIM,
+                     "center")
+        else:
+            self.txt(cx, cy - 4, big, bsize, HUD_TEXT, "center", "b")
+            if small:
+                self.txt(cx, cy + bsize, small, 10, HUD_DIM, "center")
+        if hover is not None:
+            label, value, color, detail = slices[hover]
+            share = 100.0 * value / total if total else 0
+            self.tips.append(([label, "%s  (%.0f%%)" % (detail, share)],
+                              self.mx, self.my))
+
+    def bars(self, x, y, w, h, items, ymax):
+        """Vertical stacked bars. items: [(label, [(value, colour, name)])]."""
+        n = len(items)
+        slot = w / float(n)
+        bw = slot * 0.52
+
+        def bar_at(mx, my):
+            i = int((mx - x) // slot)
+            bx_ = x + slot * i + (slot - bw) / 2
+            return i if bx_ - 6 <= mx <= bx_ + bw + 6 else None
+        self.graphs.append((x, y, w, h + 24, bar_at))
+        for i in range(1, 4):
+            yy = y + h * i / 4.0
+            self.L(x, yy, x + w, yy, self.dim(0.14), 1, (2, 5))
+        self.L(x, y + h, x + w, y + h, self.dim(0.4))
+        for i, (label, parts) in enumerate(items):
+            bx = x + slot * i + (slot - bw) / 2
+            base = y + h
+            lines = [label]
+            hot = self.inside(bx - 6, y, bw + 12, h + 24)
+            for value, color, name in parts:
+                bh = max(0.0, min(h, h * value / ymax))
+                if bh > 0.5:
+                    self.R(bx, base - bh, bw, bh, color, mix_color(
+                        HUD_BG, color, 0.8 if hot else 0.55))
+                base -= bh
+                lines.append("%s  %s" % (name, fmt_dur(value)))
+            self.txt(bx + bw / 2, y + h + 14, label, 11,
+                     self.pa if i == n - 1 else HUD_DIM, "center")
+            if hot:
+                self.tips.append((lines, self.mx, self.my))
+
+    def hbar(self, x, y, w, label, value, vmax, color, right=""):
+        self.txt(x, y, label, 11, HUD_DIM, "w")
+        self.txt(x + w, y, right, 11, HUD_TEXT, "e", "m")
+        by = y + 11
+        self.R(x, by, w, 6, self.dim(0.3))
+        fill = max(0.0, min(1.0, value / vmax if vmax else 0))
+        if fill > 0:
+            self.R(x, by, w * fill, 6, color, color)
+
+    def toggle_settings(self):
+        self.settings_open = not self.settings_open
+
+    def lock_pc(self):
+        self.close()
+        try:
+            ctypes.windll.user32.LockWorkStation()
+        except Exception:
+            pass
+
+    def task_manager(self):
+        try:
+            subprocess.Popen(["taskmgr"])
+        except Exception:
+            pass
+
+    def shot(self):
+        self.close()
+        typed_queue.put(("take a screenshot", True))
+
+    def mute(self):
+        toggle_mute_state()
+        apply_mute_icon()
+
+    def settings_panel(self):
+        x, y, w, h = 1420, 70, 460, 290
+        self.R(x, y, w, h, self.pa, self.pfill)
+        self.txt(x + 20, y + 22, "DASHBOARD SETTINGS", 12, self.pa, "w", "b")
+        self.L(x + 20, y + 40, x + w - 20, y + 40, self.dim(0.3))
+
+        def toggle(row, label, key, default=True):
+            on = bool(settings.get(key, default))
+            yy = y + 60 + row * 46
+            self.txt(x + 20, yy + 14, label, 13)
+            self.button(x + w - 100, yy, 80, 30, "ON" if on else "OFF",
+                        (lambda k=key, o=on: save_setting(k, not o)),
+                        active=on, size=11)
+
+        toggle(0, "Open when Optimus starts", "hud_on_start")
+        toggle(1, "Open when I unlock / wake", "hud_on_unlock")
+        toggle(2, "Smart memory (learn from chats)", "smart_memory")
+        cur = settings.get("hud_autoclose", 0)
+        yy = y + 60 + 3 * 46
+        self.txt(x + 20, yy + 14, "Auto-close when idle", 13)
+        options = [0, 20, 60, 180]
+        label = "OFF" if not cur else "%ds" % cur
+        nxt = options[(options.index(cur) + 1) % 4] if cur in options else 0
+        self.button(x + w - 100, yy, 80, 30, label,
+                    (lambda v=nxt: save_setting("hud_autoclose", v)),
+                    active=bool(cur), size=11)
+        self.txt(x + 20, y + h - 24,
+                 "Shortcut: Ctrl+Alt+D  ·  say \"open dashboard\"", 11,
+                 HUD_DIM)
+
+    def sector_info(self, key, snap):
+        now = snap.get("now") or {}
+        gpu = snap.get("gpu") or {}
+        h = snap.get("h") or {}
+        if key == "cpu":
+            v = now.get("cpu", 0.0)
+            return "%d%%" % round(v), v, "Processor load"
+        if key == "gpu":
+            v = gpu.get("util")
+            v = v if _finite(v) else 0.0
+            return "%d%%" % round(v), v, "Graphics load"
+        if key == "mem":
+            v = now.get("ram", 0.0)
+            return "%d%%" % round(v), v, "%s of %s" % (
+                fmt_bytes(now.get("ram_used", 0)),
+                fmt_bytes(now.get("ram_total", 0)))
+        if key == "temp":
+            ct, gt = now.get("ctemp"), gpu.get("temp")
+            val = ct if (ct is not None and _finite(ct)) else gt
+            if val is None or not _finite(val):
+                return "—", 0.0, "No temperature sensor found"
+            return "%d°" % round(val), val, "CPU %s  GPU %s" % (
+                "%d°C" % round(ct) if ct is not None and _finite(ct)
+                else "—", "%d°C" % round(gt) if _finite(gt) else "—")
+        if key == "disk":
+            drives = snap.get("drives") or []
+            if not drives:
+                return "—", 0.0, "No drives read yet"
+            d = drives[0]
+            return "%d%%" % round(d["pct"]), d["pct"], "%s is %d%% full" % (
+                d["name"], round(d["pct"]))
+        if key == "net":
+            down = now.get("down", 0)
+            peak = max(200000.0, max(h.get("down", [0]) or [0]))
+            return fmt_bytes(down).replace(" ", "")[:6], 100.0 * down / peak, \
+                "Download %s/s" % fmt_bytes(down)
+        if key == "power":
+            pct = now.get("battery")
+            if pct is None:
+                return "AC", 100.0, "No battery found"
+            return "%d%%" % pct, pct, "Charging" if now.get(
+                "plugged") else "On battery"
+        if key == "screen":
+            if usage is None:
+                return "—", 0.0, "Tracker off"
+            sm = usage.summary()
+            return fmt_dur(sm["unlocked"]).replace(" ", "")[:6], min(
+                100.0, 100.0 * sm["active"] / (8 * 3600.0)), \
+                "Screen on today"
+        if key == "apps":
+            top = usage.top_apps(1, 1) if usage else []
+            if not top:
+                return "—", 0.0, "Nothing recorded yet"
+            tot = sum(v for _, v in usage.top_apps(1, 20)) or 1
+            return top[0][0][:7].upper(), 100.0 * top[0][1] / tot, \
+                "Most used app today"
+        try:
+            stats = memory_stats()
+        except Exception:
+            stats = {"facts": 0, "turns": 0}
+        return "%d" % stats["facts"], min(100.0, stats["facts"] * 2.0), \
+            "%d facts, %d chats" % (stats["facts"], stats["turns"])
+
+    def sector_pts(self, cx, cy, r1, r2, a0, a1):
+        pts = []
+        n = max(2, int((a1 - a0) / 3))
+        for k in range(n + 1):
+            a = math.radians(a0 + (a1 - a0) * k / n)
+            pts += [cx + r2 * math.sin(a), cy - r2 * math.cos(a)]
+        for k in range(n, -1, -1):
+            a = math.radians(a0 + (a1 - a0) * k / n)
+            pts += [cx + r1 * math.sin(a), cy - r1 * math.cos(a)]
+        return pts
+
+    def left_tiles(self, snap):
+        now = snap.get("now") or {}
+        h = snap.get("h") or {}
+        st = snap.get("static") or {}
+        gpu = snap.get("gpu") or {}
+        cores = snap.get("cores") or []
+        cpu = now.get("cpu", 0.0)
+        gu = gpu.get("util")
+        gu = gu if _finite(gu) else 0.0
+        x, y = 40, 96
+        if self.tile("cpu", x, y, 540, 180, "PROCESSOR",
+                     "%d CORES / %d THREADS" % (st.get("cores", 0),
+                                                st.get("threads", 0))):
+            self.txt(x + 20, y + 70, "%d%%" % round(cpu), 34,
+                     load_color(cpu, self.pa), "w", "b")
+            self.txt(x + 20, y + 102, st.get("cpu", "")[:30], 11, HUD_DIM)
+            ct = now.get("ctemp")
+            self.chip(x + 20, y + 142, "TEMP", "%d°C" % round(ct)
+                      if ct is not None and _finite(ct) else "—")
+            self.chip(x + 100, y + 142, "CLOCK", "%.1f GHz" % (
+                now.get("mhz", 0) / 1000.0) if now.get("mhz") else "—")
+            self.graph(x + 220, y + 48, 300, 78, [(h.get("cpu", []),
+                                                   self.pa, "CPU")], 100,
+                       "%", 60)
+            count = max(1, min(16, len(cores)))
+            for i, v in enumerate(cores[:16]):
+                bx = x + 220 + i * (300 / count)
+                bw = 300 / count - 4
+                self.R(bx, y + 138, bw, 26, self.dim(0.22))
+                fill = 26 * v / 100.0
+                self.R(bx, y + 164 - fill, bw, fill, load_color(v, self.pa),
+                       mix_color(HUD_BG, load_color(v, self.pa), 0.6))
+        y = 292
+        if self.tile("gpu", x, y, 540, 180, "GRAPHICS", ""):
+            self.txt(x + 20, y + 70, "%d%%" % round(gu), 34,
+                     load_color(gu, self.pb), "w", "b")
+            self.txt(x + 20, y + 102, (gpu.get("name") or st.get(
+                "gpu_name") or "Graphics")[:30], 11, HUD_DIM)
+            gt = gpu.get("temp")
+            self.chip(x + 20, y + 142, "TEMP", "%d°C" % round(gt)
+                      if _finite(gt) else "—")
+            mu, mt = gpu.get("mem_used"), gpu.get("mem_total")
+            self.chip(x + 100, y + 142, "VRAM", "%.1f / %.0f GB" % (
+                mu / 1024.0, mt / 1024.0) if _finite(mu) and _finite(mt)
+                else "—")
+            self.graph(x + 220, y + 48, 300, 78, [
+                (h.get("gpu", []), self.pb, "GPU"),
+                (h.get("vram", []), self.pa, "VRAM")], 100, "%", 60)
+            vu = (100.0 * mu / mt) if _finite(mu) and _finite(mt) and mt \
+                else 0.0
+            self.hbar(x + 220, y + 138, 300, "VRAM", vu, 100, self.pa,
+                      "%d%%" % round(vu))
+        y = 488
+        if self.tile("mem", x, y, 540, 180, "MEMORY",
+                     "%s INSTALLED" % fmt_bytes(st.get("ram", 0))):
+            ru, rt = now.get("ram_used", 0), max(1, now.get("ram_total", 1))
+            self.donut("ram", x + 88, y + 112, 46, 11, [
+                ("In use", ru, self.pa, fmt_bytes(ru)),
+                ("Free", max(0, rt - ru), self.dim(0.28),
+                 fmt_bytes(max(0, rt - ru)))],
+                "%d%%" % round(now.get("ram", 0)), "", 17)
+            self.chip(x + 170, y + 78, "USED", fmt_bytes(ru))
+            self.chip(x + 170, y + 130, "SWAP", "%d%%" % round(
+                now.get("swap", 0)))
+            self.graph(x + 290, y + 48, 230, 112, [(h.get("ram", []),
+                                                    self.pa, "RAM")], 100,
+                       "%", 60)
+        y = 684
+        if self.tile("disk", x, y, 540, 180, "STORAGE",
+                     "R %s/s   W %s/s" % (fmt_bytes(now.get("dread", 0)),
+                                         fmt_bytes(now.get("dwrite", 0)))):
+            for i, d in enumerate((snap.get("drives") or [])[:4]):
+                yy = y + 62 + i * 30
+                self.txt(x + 20, yy, d["name"][:4], 12, HUD_TEXT, "w", "b")
+                self.R(x + 70, yy - 6, 300, 12, self.dim(0.3))
+                self.R(x + 70, yy - 6, max(1, 300 * d["pct"] / 100.0), 12,
+                       load_color(d["pct"], self.pa),
+                       mix_color(HUD_BG, load_color(d["pct"], self.pa), 0.6))
+                self.txt(x + 382, yy, "%d%%  %s / %s" % (
+                    round(d["pct"]), fmt_bytes(d["used"]),
+                    fmt_bytes(d["total"])), 10, HUD_DIM, "w", "m")
+        y = 880
+        if self.tile("screen", x, y, 540, 116, "SCREEN TIMELINE", ""):
+            self.timeline(x + 20, y + 52, 500, 22, 9)
+
+    def timeline(self, bx0, by, bw, bh, label_size=9, legend=True):
+        if usage is None:
+            return
+        sm = usage.summary()
+        now_ts = time.time()
+        midnight = datetime.now().replace(hour=0, minute=0, second=0,
+                                          microsecond=0).timestamp()
+        colors = {"on": self.pa, "locked": self.pb, "off": self.dim(0.2)}
+        names = {"on": "Unlocked", "locked": "Locked",
+                 "off": "Asleep / off"}
+        self.R(bx0, by, bw, bh, self.dim(0.4))
+        for a, b, state in build_timeline(sm["events"], now_ts):
+            x0 = bx0 + bw * (a - midnight) / 86400.0
+            x1 = bx0 + bw * (b - midnight) / 86400.0
+            self.R(x0, by + 1, max(1.5, x1 - x0), bh - 2, colors[state],
+                   mix_color(HUD_BG, colors[state], 0.6))
+            if self.inside(x0, by, max(1.5, x1 - x0), bh):
+                self.tips.append(([names[state], "%s – %s" % (
+                    fmt_clock(a), fmt_clock(b)), fmt_dur(b - a)],
+                    self.mx, self.my))
+        for hr in range(0, 25, 6):
+            xx = bx0 + bw * hr / 24.0
+            self.L(xx, by + bh, xx, by + bh + 5, self.dim(0.5))
+            self.txt(xx, by + bh + 15, "%02d" % hr, label_size, HUD_DIM,
+                     "center", "m")
+        nx = bx0 + bw * (now_ts - midnight) / 86400.0
+        self.L(nx, by - 4, nx, by + bh + 4, HUD_TEXT, 2)
+
+    def right_tiles(self, snap):
+        now = snap.get("now") or {}
+        h = snap.get("h") or {}
+        st = snap.get("static") or {}
+        gpu = snap.get("gpu") or {}
+        x, y = 1340, 96
+        ct, gt = now.get("ctemp"), gpu.get("temp")
+        has_c = ct is not None and _finite(ct)
+        if self.tile("temp", x, y, 540, 180, "TEMPERATURES", ""):
+            self.txt(x + 20, y + 70, "%s" % ("%d°C" % round(ct) if has_c
+                                            else "—"), 30,
+                     load_color((ct or 0) - 15, self.pa), "w", "b")
+            self.txt(x + 20, y + 98, "PROCESSOR", 10, HUD_DIM)
+            self.txt(x + 20, y + 134, "%s" % ("%d°C" % round(gt)
+                                             if _finite(gt) else "—"), 30,
+                     load_color((gt or 0) - 15, self.pb), "w", "b")
+            self.txt(x + 20, y + 162, "GRAPHICS", 10, HUD_DIM)
+            self.graph(x + 190, y + 48, 330, 116, [
+                (h.get("ctemp", []), self.pa, "CPU °C"),
+                (h.get("gtemp", []), self.pb, "GPU °C")], 110, "°", 60,
+                lambda v: "%d°C" % v if v else "—")
+        y = 292
+        if self.tile("net", x, y, 540, 180, "NETWORK",
+                     ((snap.get("net") or {}).get("ssid", "")).upper()):
+            self.chip(x + 20, y + 78, "DOWN",
+                      fmt_bytes(now.get("down", 0)) + "/s", self.pa)
+            self.chip(x + 20, y + 132, "UP", fmt_bytes(now.get("up", 0))
+                      + "/s", self.pb)
+            top = max(50000.0, max(h.get("down", [0]) or [0]),
+                      max(h.get("up", [0]) or [0]))
+            self.graph(x + 190, y + 48, 330, 116, [
+                (h.get("down", []), self.pa, "Down"),
+                (h.get("up", []), self.pb, "Up")], top, "", 60,
+                lambda v: fmt_bytes(v) + "/s")
+        y = 488
+        if self.tile("screen_t", x, y, 540, 180, "SCREEN TIME  ·  TODAY",
+                     datetime.now().strftime("%a %d %b").upper()):
+            self.screen_mini(x, y)
+        y = 684
+        if self.tile("apps", x, y, 540, 180, "APP USAGE", "TODAY"):
+            self.apps_mini(x, y)
+        y = 880
+        if self.tile("power", x, y, 540, 116, "POWER & SYSTEM",
+                     st.get("os", "").upper()):
+            pct = now.get("battery")
+            if pct is not None:
+                self.R(x + 20, y + 56, 70, 28, self.dim(0.5))
+                self.R(x + 90, y + 64, 5, 12, self.dim(0.5), self.dim(0.5))
+                self.R(x + 23, y + 59, 64 * pct / 100.0, 22, self.pa,
+                       mix_color(HUD_BG, self.pa, 0.6))
+                self.txt(x + 108, y + 70, "%d%%" % pct, 20, HUD_TEXT, "w",
+                         "b")
+                self.txt(x + 170, y + 62, "CHARGING" if now.get("plugged")
+                         else "ON BATTERY", 10, self.pa)
+                left = now.get("secsleft")
+                self.txt(x + 170, y + 80, fmt_dur(left) + " left" if left
+                         else "", 10, HUD_DIM)
+            else:
+                self.txt(x + 20, y + 70, "AC POWER", 16, HUD_TEXT, "w", "b")
+            up = time.time() - now.get("boot", time.time()) if now else 0
+            self.txt(x + 280, y + 62, "UPTIME  " + fmt_dur(up), 11, HUD_DIM)
+            self.txt(x + 280, y + 82, "HOST  " + st.get("host", "")[:16], 11,
+                     HUD_DIM)
+            self.txt(x + 280, y + 100, "IP  " + (snap.get("net") or {}).get(
+                "ip", ""), 11, HUD_DIM)
+
+    def screen_mini(self, x, y):
+        if usage is None:
+            self.txt(x + 20, y + 80, "Tracker not running", 13, HUD_DIM)
+            return
+        sm = usage.summary()
+        slices = [("Active", sm["active"], self.pa, fmt_dur(sm["active"])),
+                  ("Idle", sm["idle"], self.pb, fmt_dur(sm["idle"])),
+                  ("Locked", sm["locked"], self.dim(0.5),
+                   fmt_dur(sm["locked"]))]
+        shown = slices
+        if sum(s[1] for s in slices) < 1:
+            shown = [("Active", 1, self.pa, "0m")]
+        self.donut("screen_mini", x + 100, y + 112, 52, 13, shown,
+                   fmt_dur(sm["unlocked"]), "SCREEN ON", 17)
+        yy = y + 62
+        for label, value, color, detail in slices:
+            self.R(x + 220, yy - 4, 10, 10, color, color)
+            self.txt(x + 240, yy, label.upper(), 11, HUD_DIM)
+            self.txt(x + 520, yy, fmt_dur(value), 14, HUD_TEXT, "e", "b")
+            yy += 28
+        self.txt(x + 220, yy + 4, "UNLOCKED %d TIMES" % sm["unlocks"], 10,
+                 HUD_DIM)
+
+    def apps_mini(self, x, y):
+        apps = usage.top_apps(1, 4) if usage else []
+        if not apps:
+            self.txt(x + 20, y + 90, "Nothing recorded yet. This fills up as "
+                     "you use the laptop.", 11, HUD_DIM)
+            return
+        pal = self.palette()
+        slices = [(n, v, pal[i % len(pal)], fmt_dur(v))
+                  for i, (n, v) in enumerate(apps)]
+        total = sum(v for _, v in apps)
+        self.donut("apps_mini", x + 100, y + 112, 52, 13, slices,
+                   fmt_dur(total), "ACTIVE", 17)
+        yy = y + 62
+        for name, value, color, detail in slices[:5]:
+            self.R(x + 220, yy - 4, 10, 10, color, color)
+            self.txt(x + 240, yy, name[:16].upper(), 11, HUD_DIM)
+            self.txt(x + 520, yy, detail, 13, HUD_TEXT, "e", "b")
+            yy += 26
+
+    def bottom_tiles(self, snap):
+        procs = snap.get("procs") or []
+        if self.tile("brain", 630, 906, 320, 92, "OPTIMUS BRAIN", ""):
+            try:
+                stats = memory_stats()
+            except Exception:
+                stats = {"turns": 0, "facts": 0, "latest": []}
+            self.txt(650, 966, "%d" % stats["facts"], 20, self.pa, "w", "b")
+            self.txt(700, 970, "FACTS", 9, HUD_DIM)
+            self.txt(770, 966, "%d" % stats["turns"], 20, self.pb, "w", "b")
+            self.txt(820, 970, "CHATS", 9, HUD_DIM)
+            if self.inside(630, 906, 320, 92) and stats["latest"]:
+                self.tips.append((["LATEST FACTS"] + [f[:56] for f in
+                                                       stats["latest"][:4]],
+                                  self.mx, self.my))
+        if self.tile("procs", 970, 906, 320, 92, "TOP PROCESSES", ""):
+            for i, (name, cpu_p, mem) in enumerate(procs[:2]):
+                self.txt(990, 950 + i * 22, re.sub(r"\.exe$", "", name,
+                         flags=re.I)[:16].upper(), 10, HUD_DIM)
+                self.txt(1270, 950 + i * 22, "%.1f%%  %s" % (
+                    cpu_p, fmt_bytes(mem)), 10, HUD_TEXT, "e", "m")
+
+    def range_chips(self, x, y):
+        for i, (label, secs) in enumerate((("1 MIN", 60), ("3 MIN", 180),
+                                           ("5 MIN", 300))):
+            self.button(x + i * 70, y, 64, 28, label,
+                        (lambda s=secs: setattr(self, "rng", s)),
+                        active=(self.rng == secs), size=10)
+
+    def detail_cpu(self, x, y, w, h, snap):
+        now = snap.get("now") or {}
+        hh = snap.get("h") or {}
+        st = snap.get("static") or {}
+        cores = snap.get("cores") or []
+        cpu = now.get("cpu", 0.0)
+        self.txt(x + 40, y + 130, "%d%%" % round(cpu), 72,
+                 load_color(cpu, self.pa), "w", "b")
+        self.txt(x + 40, y + 190, st.get("cpu", ""), 14, HUD_TEXT, "w", "b")
+        ct = now.get("ctemp")
+        for i, (lab, val) in enumerate((
+                ("TEMPERATURE", "%d°C" % round(ct) if ct is not None
+                 and _finite(ct) else "—"),
+                ("CLOCK", "%.2f GHz" % (now.get("mhz", 0) / 1000.0)),
+                ("CORES", "%d" % st.get("cores", 0)),
+                ("THREADS", "%d" % st.get("threads", 0)))):
+            self.chip(x + 420 + i * 170, y + 110, lab, val)
+        self.range_chips(x + w - 240, y + 84)
+        self.graph(x + 40, y + 230, w - 80, 250, [(hh.get("cpu", []),
+                                                   self.pa, "CPU total")],
+                   100, "%", self.rng)
+        self.txt(x + 40, y + 512, "PER-CORE LOAD", 11, self.pa, "w", "b")
+        per = (len(cores) + 1) // 2 or 1
+        for i, v in enumerate(cores):
+            cx0 = x + 40 + (i // per) * 680
+            cy0 = y + 546 + (i % per) * 36
+            self.txt(cx0, cy0 + 5, "CORE %d" % (i + 1), 10, HUD_DIM, "w",
+                     "m")
+            self.R(cx0 + 80, cy0, 480, 10, self.dim(0.25))
+            if v > 0.5:
+                self.R(cx0 + 80, cy0, 480 * v / 100.0, 10,
+                       load_color(v, self.pa), load_color(v, self.pa))
+            self.txt(cx0 + 580, cy0 + 5, "%d%%" % v, 11, HUD_TEXT, "w", "m")
+
+    def detail_gpu(self, x, y, w, h, snap):
+        hh = snap.get("h") or {}
+        st = snap.get("static") or {}
+        gpu = snap.get("gpu") or {}
+        gu = gpu.get("util")
+        gu = gu if _finite(gu) else 0.0
+        self.txt(x + 40, y + 130, "%d%%" % round(gu), 72,
+                 load_color(gu, self.pb), "w", "b")
+        self.txt(x + 40, y + 190, (gpu.get("name") or st.get(
+            "gpu_name") or "Graphics"), 14, HUD_TEXT, "w", "b")
+        others = [n for n in (st.get("gpus") or []) if n != (
+            gpu.get("name") or st.get("gpu_name"))]
+        if others:
+            self.txt(x + 40, y + 212, "ALSO: " + ", ".join(others)[:70], 11,
+                     HUD_DIM)
+        mu, mt = gpu.get("mem_used"), gpu.get("mem_total")
+        for i, (lab, val) in enumerate((
+                ("TEMPERATURE", "%d°C" % round(gpu["temp"]) if _finite(
+                    gpu.get("temp")) else "—"),
+                ("POWER", "%d W" % round(gpu["power"]) if _finite(
+                    gpu.get("power")) else "—"),
+                ("CLOCK", "%d MHz" % round(gpu["clock"]) if _finite(
+                    gpu.get("clock")) else "—"),
+                ("VRAM", "%.1f / %.0f GB" % (mu / 1024.0, mt / 1024.0)
+                 if _finite(mu) and _finite(mt) else "—"))):
+            self.chip(x + 480 + i * 210, y + 110, lab, val)
+        self.range_chips(x + w - 240, y + 84)
+        self.graph(x + 40, y + 250, w - 80, 300, [
+            (hh.get("gpu", []), self.pb, "GPU load"),
+            (hh.get("vram", []), self.pa, "VRAM")], 100, "%", self.rng)
+        vu = (100.0 * mu / mt) if _finite(mu) and _finite(mt) and mt else 0.0
+        self.hbar(x + 40, y + 600, 600, "VRAM", vu, 100, self.pa,
+                  "%d%%" % round(vu))
+        pw = gpu.get("power")
+        self.hbar(x + 40, y + 650, 600, "POWER", pw if _finite(pw) else 0,
+                  120, self.pb, "%d W" % round(pw) if _finite(pw) else "—")
+        gt = gpu.get("temp")
+        self.hbar(x + 40, y + 700, 600, "TEMPERATURE",
+                  gt if _finite(gt) else 0, 100,
+                  load_color(gt if _finite(gt) else 0, self.pa),
+                  "%d°C" % round(gt) if _finite(gt) else "—")
+        if not _finite(gt):
+            self.txt(x + 700, y + 640, "Detailed GPU readings need an "
+                     "NVIDIA card (nvidia-smi).", 12, HUD_DIM)
+
+    def detail_mem(self, x, y, w, h, snap):
+        now = snap.get("now") or {}
+        hh = snap.get("h") or {}
+        ru, rt = now.get("ram_used", 0), max(1, now.get("ram_total", 1))
+        self.donut("ram_big", x + 220, y + 250, 110, 26, [
+            ("In use", ru, self.pa, fmt_bytes(ru)),
+            ("Free", max(0, rt - ru), self.dim(0.28),
+             fmt_bytes(max(0, rt - ru)))], "%d%%" % round(now.get("ram", 0)),
+            "RAM", 40)
+        su, stt = now.get("swap_used", 0), max(1, now.get("swap_total", 1))
+        self.donut("swap_big", x + 500, y + 250, 70, 18, [
+            ("Swap used", su, self.pb, fmt_bytes(su)),
+            ("Swap free", max(0, stt - su), self.dim(0.28),
+             fmt_bytes(max(0, stt - su)))], "%d%%" % round(
+                now.get("swap", 0)), "SWAP", 28)
+        self.chip(x + 40, y + 440, "USED", fmt_bytes(ru))
+        self.chip(x + 200, y + 440, "TOTAL", fmt_bytes(rt))
+        self.chip(x + 360, y + 440, "AVAILABLE", fmt_bytes(max(0, rt - ru)))
+        self.range_chips(x + w - 240, y + 84)
+        self.graph(x + 650, y + 140, w - 690, 300, [(hh.get("ram", []),
+                                                     self.pa, "RAM")], 100,
+                   "%", self.rng)
+        self.txt(x + 40, y + 500, "LARGEST MEMORY USERS", 11, self.pa, "w",
+                 "b")
+        procs = sorted(snap.get("procs") or [], key=lambda r: r[2],
+                       reverse=True)[:6]
+        for i, (name, cpu_p, mem) in enumerate(procs):
+            yy = y + 540 + i * 44
+            self.txt(x + 40, yy, re.sub(r"\.exe$", "", name, flags=re.I)[:28]
+                     .upper(), 12, HUD_DIM)
+            self.R(x + 420, yy - 6, 700, 10, self.dim(0.25))
+            self.R(x + 420, yy - 6, max(1, min(700, 700 * mem / rt)), 10,
+                   self.pb, self.pb)
+            self.txt(x + 1140, yy, fmt_bytes(mem), 12, HUD_TEXT, "w", "m")
+
+    def detail_temp(self, x, y, w, h, snap):
+        now = snap.get("now") or {}
+        hh = snap.get("h") or {}
+        gpu = snap.get("gpu") or {}
+        ct, gt = now.get("ctemp"), gpu.get("temp")
+        has_c = ct is not None and _finite(ct)
+        self.txt(x + 40, y + 130, "%s" % ("%d°C" % round(ct) if has_c
+                                          else "—"), 64,
+                 load_color((ct or 0) - 15, self.pa), "w", "b")
+        self.txt(x + 40, y + 180, "PROCESSOR", 12, HUD_DIM)
+        self.txt(x + 420, y + 130, "%s" % ("%d°C" % round(gt)
+                                           if _finite(gt) else "—"), 64,
+                 load_color((gt or 0) - 15, self.pb), "w", "b")
+        self.txt(x + 420, y + 180, "GRAPHICS", 12, HUD_DIM)
+        self.range_chips(x + w - 240, y + 84)
+        self.graph(x + 40, y + 230, w - 80, 420, [
+            (hh.get("ctemp", []), self.pa, "CPU °C"),
+            (hh.get("gtemp", []), self.pb, "GPU °C")], 110, "°", self.rng,
+            lambda v: "%d°C" % v if v else "—")
+        how = getattr(vitals, "temp_how", None) if vitals else None
+        note = {"zone": "Source: Windows thermal zone sensor",
+                "acpi": "Source: ACPI thermal zone",
+                "lhm": "Source: LibreHardwareMonitor",
+                "ohm": "Source: OpenHardwareMonitor"}.get(how)
+        if not has_c:
+            note = ("No CPU temperature sensor was found. Running "
+                    "LibreHardwareMonitor in the background enables it.")
+        self.txt(x + 40, y + 690, note or "", 12, HUD_DIM)
+
+    def detail_disk(self, x, y, w, h, snap):
+        now = snap.get("now") or {}
+        hh = snap.get("h") or {}
+        drives = (snap.get("drives") or [])[:4]
+        for i, d in enumerate(drives):
+            cx = x + 190 + i * 320
+            self.donut("drive%d" % i, cx, y + 210, 80, 18, [
+                ("Used", d["used"], load_color(d["pct"], self.pa),
+                 fmt_bytes(d["used"])),
+                ("Free", max(0, d["total"] - d["used"]), self.dim(0.28),
+                 fmt_bytes(max(0, d["total"] - d["used"])))],
+                "%d%%" % round(d["pct"]), d["name"], 28)
+            self.txt(cx, y + 330, "%s of %s" % (fmt_bytes(d["used"]),
+                                                fmt_bytes(d["total"])), 12,
+                     HUD_DIM, "center")
+        self.chip(x + 40, y + 420, "READ", fmt_bytes(now.get("dread", 0))
+                  + "/s", self.pa)
+        self.chip(x + 240, y + 420, "WRITE", fmt_bytes(now.get("dwrite", 0))
+                  + "/s", self.pb)
+        self.range_chips(x + w - 240, y + 404)
+        top = max(500000.0, max(hh.get("dread", [0]) or [0]),
+                  max(hh.get("dwrite", [0]) or [0]))
+        self.graph(x + 40, y + 470, w - 80, 320, [
+            (hh.get("dread", []), self.pa, "Read"),
+            (hh.get("dwrite", []), self.pb, "Write")], top, "", self.rng,
+            lambda v: fmt_bytes(v) + "/s")
+
+    def detail_net(self, x, y, w, h, snap):
+        now = snap.get("now") or {}
+        hh = snap.get("h") or {}
+        net = snap.get("net") or {}
+        self.chip(x + 40, y + 120, "DOWNLOAD", fmt_bytes(now.get("down", 0))
+                  + "/s", self.pa)
+        self.chip(x + 300, y + 120, "UPLOAD", fmt_bytes(now.get("up", 0))
+                  + "/s", self.pb)
+        self.chip(x + 560, y + 120, "NETWORK", net.get("ssid") or "—")
+        self.chip(x + 820, y + 120, "SIGNAL", "%d%%" % net.get("signal", 0)
+                  if net.get("signal") else "—")
+        self.chip(x + 1040, y + 120, "ADDRESS", net.get("ip") or "—")
+        self.range_chips(x + w - 240, y + 168)
+        top = max(50000.0, max(hh.get("down", [0]) or [0]),
+                  max(hh.get("up", [0]) or [0]))
+        self.graph(x + 40, y + 210, w - 80, 280, [
+            (hh.get("down", []), self.pa, "Download")], top, "", self.rng,
+            lambda v: fmt_bytes(v) + "/s")
+        self.graph(x + 40, y + 530, w - 80, 250, [
+            (hh.get("up", []), self.pb, "Upload")], top, "", self.rng,
+            lambda v: fmt_bytes(v) + "/s")
+        self.txt(x + 40, y + 200, "DOWNLOAD", 10, self.pa)
+        self.txt(x + 40, y + 520, "UPLOAD", 10, self.pb)
+
+    def detail_power(self, x, y, w, h, snap):
+        now = snap.get("now") or {}
+        st = snap.get("static") or {}
+        gpu = snap.get("gpu") or {}
+        pct = now.get("battery")
+        cx, cy = x + 260, y + 300
+        self.arc(cx, cy, 150, 90, -359.9, self.dim(0.16), 18, (2, 3))
+        if pct is not None:
+            self.arc(cx, cy, 150, 90, -3.59 * pct, load_color(
+                100 - pct, self.pa), 18, (2, 3))
+            self.txt(cx, cy - 8, "%d%%" % pct, 56, HUD_TEXT, "center", "b")
+            self.txt(cx, cy + 44, "CHARGING" if now.get("plugged")
+                     else "ON BATTERY", 12, self.pa, "center", "b")
+            left = now.get("secsleft")
+            if left:
+                self.txt(cx, cy + 68, fmt_dur(left) + " remaining", 11,
+                         HUD_DIM, "center")
+        else:
+            self.txt(cx, cy, "AC", 56, HUD_TEXT, "center", "b")
+        up = time.time() - now.get("boot", time.time()) if now else 0
+        rows = [("HOST", st.get("host", "")), ("SYSTEM", st.get("os", "")),
+                ("PROCESSOR", st.get("cpu", "")),
+                ("CORES / THREADS", "%d / %d" % (st.get("cores", 0),
+                                                 st.get("threads", 0))),
+                ("GRAPHICS", gpu.get("name") or st.get("gpu_name") or "—"),
+                ("MEMORY", fmt_bytes(st.get("ram", 0))),
+                ("UPTIME", fmt_dur(up)),
+                ("ADDRESS", (snap.get("net") or {}).get("ip") or "—")]
+        for i, (lab, val) in enumerate(rows):
+            yy = y + 140 + i * 58
+            self.txt(x + 560, yy, lab, 10, HUD_DIM)
+            self.txt(x + 560, yy + 22, str(val)[:60], 16, HUD_TEXT, "w", "b")
+            self.L(x + 560, yy + 40, x + w - 60, yy + 40, self.dim(0.2))
+
+    def detail_screen(self, x, y, w, h, snap):
+        if usage is None:
+            self.txt(x + 40, y + 120, "The screen-time tracker is not "
+                     "running.", 16, HUD_DIM)
+            return
+        sm = usage.summary()
+        slices = [("Active", sm["active"], self.pa, fmt_dur(sm["active"])),
+                  ("Idle", sm["idle"], self.pb, fmt_dur(sm["idle"])),
+                  ("Locked", sm["locked"], self.dim(0.5),
+                   fmt_dur(sm["locked"]))]
+        shown = slices if sum(s[1] for s in slices) >= 1 else [
+            ("Active", 1, self.pa, "0m")]
+        self.donut("screen_big", x + 170, y + 190, 100, 24, shown,
+                   fmt_dur(sm["unlocked"]), "SCREEN ON", 28)
+        yy = y + 100
+        for label, value, color, detail in slices:
+            self.R(x + 330, yy - 5, 12, 12, color, color)
+            self.txt(x + 352, yy, label.upper(), 12, HUD_DIM)
+            self.txt(x + 520, yy, fmt_dur(value), 16, HUD_TEXT, "e", "b")
+            yy += 36
+        self.txt(x + 330, yy + 6, "UNLOCKED %d TIMES" % sm["unlocks"], 11,
+                 HUD_DIM)
+        self.txt(x + 330, yy + 28, "FIRST ON  %s" % (fmt_clock(sm["first"])
+                                                     if sm["first"] else "—"),
+                 11, HUD_DIM)
+        self.txt(x + 330, yy + 50, "ASLEEP / OFF  %s" % fmt_dur(sm["off"]),
+                 11, HUD_DIM)
+        self.txt(x + 640, y + 84, "THIS WEEK", 11, self.pa, "w", "b")
+        rows = usage.week()
+        items = [(lab, [(act, self.pa, "Active"), (idl, self.pb, "Idle"),
+                        (loc, self.dim(0.5), "Locked")])
+                 for lab, act, idl, loc in rows]
+        top = max([sum(p[0] for p in parts) for _, parts in items]
+                  + [3600.0])
+        self.bars(x + 640, y + 112, 700, 200, items, top)
+        self.txt(x + 640, y + 366, "HOURLY ACTIVITY", 11, self.pa, "w", "b")
+        hours = sm["hours"]
+        mx_ = max(max(hours), 900.0)
+        for hr in range(24):
+            bx = x + 640 + hr * 29.5
+            v = hours[hr]
+            bh = 110 * v / mx_
+            hot = self.inside(bx - 2, y + 390, 28, 130)
+            self.R(bx, y + 500 - 110, 24, 110, self.dim(0.16))
+            if bh > 0.5:
+                self.R(bx, y + 500 - bh, 24, bh, self.pa,
+                       mix_color(HUD_BG, self.pa, 0.8 if hot else 0.5))
+            if hr % 3 == 0:
+                self.txt(bx + 12, y + 518, "%02d" % hr, 9, HUD_DIM,
+                         "center", "m")
+            if hot:
+                self.tips.append((["%02d:00" % hr, fmt_dur(v) + " active"],
+                                  self.mx, self.my))
+        self.txt(x + 40, y + 400, "TIMELINE  ·  TODAY", 11, self.pa, "w",
+                 "b")
+        self.timeline(x + 40, y + 430, 540, 40, 10)
+        lx = x + 40
+        for name, col in (("UNLOCKED", self.pa), ("LOCKED", self.pb),
+                          ("ASLEEP / OFF", self.dim(0.2))):
+            self.R(lx, y + 508, 10, 10, col, col)
+            self.txt(lx + 16, y + 513, name, 10, HUD_DIM)
+            lx += 150
+        self.txt(x + 40, y + 556, "RECENT EVENTS", 11, self.pa, "w", "b")
+        labels = {"unlock": "Unlocked", "lock": "Locked",
+                  "resume": "Woke up", "start": "Optimus started"}
+        for i, ev in enumerate(reversed(sm["events"][-8:])):
+            yy = y + 590 + i * 26
+            self.txt(x + 40, yy, fmt_clock(ev[0]), 12, HUD_DIM, "w", "m")
+            self.txt(x + 150, yy, labels.get(ev[1], ev[1]).upper(), 12,
+                     HUD_TEXT, "w", "m")
+        week = usage.week()
+        avg = sum(r[1] for r in week) / 7.0
+        for i, (lab, val) in enumerate((
+                ("7-DAY AVERAGE ACTIVE", fmt_dur(avg)),
+                ("ACTIVE TODAY", fmt_dur(sm["active"])),
+                ("LOCKED TODAY", fmt_dur(sm["locked"])))):
+            tx = x + 640 + i * 240
+            self.R(tx, y + 540, 224, 70, self.dim(0.3))
+            self.txt(tx + 14, y + 560, lab, 9, HUD_DIM)
+            self.txt(tx + 14, y + 590, val, 20, HUD_TEXT, "w", "b")
+
+    def detail_apps(self, x, y, w, h, snap):
+        for i, (label, d) in enumerate((("TODAY", 1), ("7 DAYS", 7))):
+            self.button(x + w - 260 + i * 90, y + 84, 84, 30, label,
+                        (lambda v=d: setattr(self, "apps_days", v)),
+                        active=(self.apps_days == d), size=10)
+        apps = usage.top_apps(self.apps_days, 9) if usage else []
+        if not apps:
+            self.txt(x + 40, y + 140, "Nothing recorded yet. Keep using your "
+                     "laptop and this fills up.", 14, HUD_DIM)
+            return
+        pal = self.palette()
+        slices = [(n, v, pal[i % len(pal)], fmt_dur(v))
+                  for i, (n, v) in enumerate(apps)]
+        total = sum(v for _, v in apps)
+        self.donut("apps_big", x + 300, y + 400, 190, 40, slices,
+                   fmt_dur(total), "ACTIVE", 44)
+        top = apps[0][1] or 1
+        for i, (name, value, color, detail) in enumerate(slices[:10]):
+            yy = y + 160 + i * 62
+            self.R(x + 640, yy - 6, 12, 12, color, color)
+            self.txt(x + 664, yy, name.upper(), 13, HUD_TEXT)
+            self.txt(x + w - 60, yy, detail, 16, HUD_TEXT, "e", "b")
+            self.R(x + 664, yy + 16, w - 780, 6, self.dim(0.25))
+            self.R(x + 664, yy + 16, max(1, (w - 780) * value / top), 6,
+                   color, color)
+
+    def detail_brain(self, x, y, w, h, snap):
+        try:
+            stats = memory_stats()
+        except Exception:
+            stats = {"turns": 0, "facts": 0, "days": 0, "latest": []}
+        for i, (lab, val, col) in enumerate((
+                ("FACTS LEARNED", stats["facts"], self.pa),
+                ("CHATS SAVED", stats["turns"], self.pb),
+                ("DAYS REMEMBERED", stats["days"], self.pa))):
+            self.txt(x + 60 + i * 340, y + 130, "%d" % val, 56, col, "w",
+                     "b")
+            self.txt(x + 60 + i * 340, y + 176, lab, 11, HUD_DIM)
+        self.txt(x + 60, y + 250, "WHAT OPTIMUS HAS LEARNED ABOUT YOU", 12,
+                 self.pa, "w", "b")
+        facts = stats["latest"] or ["Nothing yet. Just talk to me normally "
+                                    "and I'll pick things up."]
+        for i, fact in enumerate(facts[:8]):
+            yy = y + 296 + i * 46
+            self.R(x + 60, yy - 5, 8, 8, self.pa, self.pa)
+            self.txt(x + 84, yy, fact[:90], 14, HUD_TEXT)
+        on = bool(settings.get("smart_memory", True))
+        self.txt(x + 60, y + h - 80, "Smart memory (learn from chats)", 13)
+        self.button(x + 420, y + h - 94, 90, 32, "ON" if on else "OFF",
+                    (lambda o=on: save_setting("smart_memory", not o)),
+                    active=on, size=11)
+
+    def detail_procs(self, x, y, w, h, snap):
+        procs = snap.get("procs") or []
+        self.txt(x + 40, y + 90, "PROCESS", 10, HUD_DIM)
+        self.txt(x + 620, y + 90, "CPU", 10, HUD_DIM)
+        self.txt(x + 1000, y + 90, "MEMORY", 10, HUD_DIM)
+        for i, (name, cpu_p, mem) in enumerate(procs[:8]):
+            yy = y + 140 + i * 70
+            self.txt(x + 40, yy, re.sub(r"\.exe$", "", name, flags=re.I)[:30]
+                     .upper(), 14, HUD_TEXT, "w", "b")
+            self.R(x + 620, yy - 6, 260, 10, self.dim(0.25))
+            self.R(x + 620, yy - 6, max(1, min(260, 260 * cpu_p / 40.0)), 10,
+                   self.pa, self.pa)
+            self.txt(x + 896, yy, "%.1f%%" % cpu_p, 12, HUD_TEXT, "w", "m")
+            self.R(x + 1000, yy - 6, 260, 10, self.dim(0.25))
+            self.R(x + 1000, yy - 6, max(1, min(260, 260 * mem / 2e9)), 10,
+                   self.pb, self.pb)
+            self.txt(x + 1276, yy, fmt_bytes(mem), 12, HUD_TEXT, "w", "m")
+
+    # ---------------- events ----------------
+    def to_design(self, e):
+        return (e.x - self.ox) / self.s, (e.y - self.oy) / self.s
+
+    def on_move(self, e):
+        self.mx, self.my = self.to_design(e)
+        self.last_input = time.time()
+
+    def active_names(self):
+        e = self.exp
+        if e:
+            return ["exp"] if (e["p"] >= 1.0 and e["dir"] > 0) else []
+        names = [n for n, gap, delay in PAGE_GROUPS]
+        return (["settings"] if self.settings_open else []) + names
+
+    def mark_all(self):
+        self.dirty.update(n for n, gap, delay in PAGE_GROUPS)
+        self.dirty.update(("settings", "exp"))
+
+    def on_click(self, e):
+        self.mx, self.my = self.to_design(e)
+        self.last_input = time.time()
+        self.ripples.append((self.mx, self.my, time.time()))
+        del self.ripples[:-6]
+        try:
+            self.canvas.focus_set()
+        except Exception:
+            pass
+        names = self.active_names()
+        for name in names:
+            g = self.gs.get(name)
+            if not g:
+                continue
+            for x, y, w, h, fn in reversed(g["clicks"]):
+                if x <= self.mx <= x + w and y <= self.my <= y + h:
+                    try:
+                        fn()
+                    except Exception:
+                        log_problem("a dashboard button")
+                    self.mark_all()
+                    return
+        for name in names:
+            g = self.gs.get(name)
+            if not g:
+                continue
+            for key, (cx, cy, r, th, spans) in g["donuts"].items():
+                dist = math.hypot(self.mx - cx, self.my - cy)
+                if r - th * 0.8 <= dist <= r + th * 0.8:
+                    ang = math.degrees(math.atan2(self.mx - cx,
+                                                  -(self.my - cy))) % 360.0
+                    for a0, a1, i in spans:
+                        if a0 <= ang < a1:
+                            self.focus[key] = None if self.focus.get(
+                                key) == i else i
+                            self.mark_all()
+                            return
+        if self.exp and self.exp["dir"] > 0 and self.exp["p"] >= 1.0:
+            x, y, w, h = self.exp_rect()
+            if self.exp["id"] != "custom" and not (
+                    x <= self.mx <= x + w and y <= self.my <= y + h):
+                self.collapse()
+
+    def on_key(self, e):
+        self.last_input = time.time()
+        if (e.keysym or "").lower() == "escape":
+            self.back()
+
+    def back(self):
+        """Escape: close the open panel first, then the dashboard."""
+        if self.settings_open:
+            self.settings_open = False
+            self.mark_all()
+        elif self.exp and self.exp["dir"] > 0:
+            self.collapse()
+        else:
+            self.close()
+
+    def expand(self, key, rect):
+        self.focus.clear()
+        self.flash[key] = time.time()
+        self.settings_open = False
+        self.exp = {"id": key, "from": rect, "p": 0.0, "dir": 1}
+
+    def collapse(self):
+        if self.exp:
+            self.exp["dir"] = -1
+
+    # ---------------- hover bookkeeping ----------------
+    def hover_sig(self):
+        mx, my = self.mx, self.my
+        if mx < 0:
+            return ()
+        sig = []
+        for name in self.active_names():
+            g = self.gs.get(name)
+            if not g:
+                continue
+            for x, y, w, h, fn in g["clicks"]:
+                if x <= mx <= x + w and y <= my <= y + h:
+                    sig.append((x, y))
+            for x, y, w, h, fn in g["graphs"]:
+                if x <= mx <= x + w and y <= my <= y + h:
+                    sig.append((x, y, fn(mx, my)))
+            for key, (cx, cy, r, th, spans) in g["donuts"].items():
+                if r - th * 0.8 <= math.hypot(mx - cx, my - cy) <= (
+                        r + th * 0.8):
+                    ang = math.degrees(math.atan2(mx - cx, -(my - cy))
+                                       ) % 360.0
+                    sig.append((key, next((i for a0, a1, i in spans
+                                           if a0 <= ang < a1), None)))
+        return tuple(sig)
+
+    @staticmethod
+    def touches(g, mx, my):
+        for x, y, w, h, fn in g["clicks"]:
+            if x <= mx <= x + w and y <= my <= y + h:
+                return True
+        for x, y, w, h, fn in g["graphs"]:
+            if x <= mx <= x + w and y <= my <= y + h:
+                return True
+        for key, (cx, cy, r, th, spans) in g["donuts"].items():
+            if math.hypot(mx - cx, my - cy) <= r + th:
+                return True
+        return False
+
+    def check_hover(self):
+        sig = self.hover_sig()
+        if sig == self.sig:
+            return
+        for name in self.active_names():
+            g = self.gs.get(name)
+            if g and (self.touches(g, self.mx, self.my)
+                      or self.touches(g, *self.sig_m)):
+                self.dirty.add(name)
+                g["tips"] = []
+        self.sig, self.sig_m = sig, (self.mx, self.my)
+
+    # ---------------- the frame loop ----------------
+    def tick(self):
+        if self.win is None:
+            return
+        started = time.time()
+        try:
+            self.frame(started)
+            self.errors = 0
+        except Exception:
+            self.errors += 1
+            if self.errors == 1:
+                log_problem("the dashboard")
+            if self.errors >= 3:
+                self.close()
+                return
+        if self.win is None:
+            return
+        done = time.time()
+        # steady pacing: aim at the next 1/60 s slot, never burst to catch up
+        self.next_t = max(self.next_t + self.frame_dt, done - self.frame_dt)
+        self.win.after(max(1, int((self.next_t - done) * 1000)), self.tick)
+
+    def esc_down(self):
+        try:
+            return bool(ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000)
+        except Exception:
+            return False
+
+    def snapshot(self):
+        v = vitals
+        snap = {"ok": v is not None}
+        if v is None:
+            return snap
+        with v.lock:
+            snap.update({
+                "now": dict(v.now), "cores": list(v.cores),
+                "gpu": dict(v.gpu), "drives": list(v.drives),
+                "procs": list(v.procs), "net": dict(v.net),
+                "static": dict(v.static),
+                "h": {k: list(d) for k, d in v.h.items()}})
+        return snap
+
+    def remove_group(self, name):
+        self.gs.pop(name, None)
+        self.gt.pop(name, None)
+        try:
+            self.canvas.delete("g_" + name)
+        except Exception:
+            pass
+
+    def draw_group(self, name):
+        tag = "g_" + name
+        self.canvas.delete(tag)
+        g = {"clicks": [], "tips": [], "donuts": {}, "graphs": []}
+        self.gs[name] = g
+        self.clicks, self.tips = g["clicks"], g["tips"]
+        self.donuts, self.graphs = g["donuts"], g["graphs"]
+        self.c.tag = tag
+        saved_m = (self.mx, self.my)
+        if self.exp and name != "exp":
+            self.mx = self.my = -1.0
+        draw = {"top": self.top_bar, "clock": self.clock_block,
+                "hero": self.hero, "left": self.left_tiles,
+                "right": self.right_tiles, "bottom": self.bottom_tiles,
+                "settings": lambda s: self.settings_panel(),
+                "exp": self.g_exp}[name]
+        try:
+            if (name in ("left", "right", "bottom")
+                    and not self.cfg.get(name, True)):
+                pass
+            elif name == "clock" and self.cfg["clock"] == "none":
+                pass
+            else:
+                draw(self.snap)
+        except Exception:
+            self.sm["_bad"] = self.sm.get("_bad", 0) + 1
+            if self.sm["_bad"] <= 2:
+                log_problem("dashboard part " + name)
+        finally:
+            self.c.tag = ""
+            self.mx, self.my = saved_m
+        self.canvas.tag_lower(tag, "fxtop" if name in ("settings", "exp")
+                              else "fxf")
+
+    def pick_group(self, now, t):
+        e = self.exp
+        if e and e["id"] == "custom":
+            cands = ([("exp", 0.5, 0.0)] if (e["p"] >= 1.0
+                                             and e["dir"] > 0) else [])
+            cands += list(PAGE_GROUPS)
+        elif e:
+            cands = ([("exp", 0.5, 0.0)]
+                     if (e["p"] >= 1.0 and e["dir"] > 0) else [])
+        else:
+            cands = ([("settings", 0.5, 0.0)] if self.settings_open else [])
+            cands += list(PAGE_GROUPS)
+        best, best_over = None, -1.0
+        for name, gap, delay in cands:
+            if t < delay:
+                continue
+            last = self.gt.get(name)
+            if last is None:
+                over = 100.0
+            elif name in self.dirty:
+                over = 50.0
+            elif name == "clock":
+                over = 5.0 if int(now) != int(last) else -1.0
+            else:
+                over = now - last - gap
+            if over >= 0 and over > best_over:
+                best, best_over = name, over
+        if best is not None:
+            self.dirty.discard(best)
+            self.gt[best] = now
+            self.draw_group(best)
+
+    def frame(self, now):
+        t = now - self.t0
+        dt = max(0.0, min(0.1, now - self.last_t))
+        self.last_t = now
+        if not self.opaque:
+            try:
+                self.win.attributes("-alpha", min(1.0, t / 0.55))
+            except Exception:
+                pass
+            if t >= 0.55:
+                self.opaque = True      # fully opaque = cheapest compositing
+        if t > 0.4 and not self.lifted:
+            self.lifted = True
+            try:
+                self.root.lift()        # keep the orb above the dashboard
+            except Exception:
+                pass
+        if vitals is not None and now - self.sm.get("_touch", 0) > 1.0:
+            self.sm["_touch"] = now
+            vitals.touch()
+        if not self.esc_down():
+            self.esc_ready = True
+        elif self.esc_ready and t > 0.8:
+            self.esc_ready = False
+            self.back()
+            if self.win is None:
+                return
+        limit = settings.get("hud_autoclose", 0)
+        if limit and now - self.last_input > limit and t > limit:
+            self.close()
+            return
+        if now - self.snap_t > 0.25:
+            self.snap_t = now
+            self.snap = self.snapshot()
+        e = self.exp
+        if e:
+            e["p"] = max(0.0, min(1.0, e["p"] + e["dir"] * dt / 0.32))
+            if e["dir"] < 0:
+                self.remove_group("exp")
+                if e["p"] <= 0:
+                    self.exp = None
+                    self.mark_all()
+        if self.want_expand and t > 1.0:
+            key, self.want_expand = self.want_expand, None
+            self.expand(key, (960, 540, 2, 2))
+        if self.peek_until and now > self.peek_until:
+            self.peek_until = 0.0
+            self.dirty.add("exp")
+        if not self.settings_open and "settings" in self.gs:
+            self.remove_group("settings")
+        self.check_hover()
+        self.pick_group(now, t)
+        self.fx_update(t, dt, now)
+        over = False
+        for name in self.active_names():
+            g = self.gs.get(name)
+            if g and any(x <= self.mx <= x + w and y <= self.my <= y + h
+                         for x, y, w, h, fn in g["clicks"]):
+                over = True
+                break
+        want = "hand2" if over else ""
+        if want != self.last_cursor:
+            self.last_cursor = want
+            try:
+                self.canvas.config(cursor=want)
+            except Exception:
+                pass
+
+    # ---------------- page parts (each is one refresh group) ----------
+    def clock_block(self, snap):
+        now = snap.get("now") or {}
+        stamp = datetime.now()
+        if self.cfg["clock"] == "plain":
+            self.txt(960, 112, stamp.strftime("%I:%M:%S %p"), 46, HUD_TEXT, "center", "b")
+        else:
+            self.clock(960, 90, stamp)
+        self.txt(960, 158, stamp.strftime("%A  ·  %d %B %Y").upper(), 11,
+                 HUD_DIM, "center")
+        zone = time.strftime("%Z").upper()
+        up = time.time() - now.get("boot", time.time()) if now else 0
+        self.txt(960, 176, "%s  ·  UPTIME %s" % (zone, fmt_dur(up)), 9,
+                 self.pa, "center")
+
+    def top_bar(self, snap):
+        # a small drawn Optimus mark instead of a picture
+        pts = []
+        for k in range(6):
+            a = math.radians(30 + 60 * k)
+            pts += [66 + 22 * math.cos(a), 44 + 22 * math.sin(a)]
+        self.poly(pts, self.pa, "", 2)
+        self.arc(66, 44, 9, 60, 300, mix_color(self.pa, "#ffffff", 0.6), 2)
+        self.txt(104, 34, "OPTIMUS", 20, HUD_TEXT, "w", "b")
+        host = (snap.get("static") or {}).get("host", "")
+        self.txt(106, 60, "COMMAND DECK  ·  %s" % host.upper(), 9, HUD_DIM)
+        items = [("LISTEN", lambda: wake_queue.put("wake"),
+                  "Wake Optimus and talk"),
+                 ("LOCK PC", self.lock_pc, "Lock the laptop"),
+                 ("TASKS", self.task_manager, "Open Task Manager"),
+                 ("SHOT", self.shot, "Take a screenshot"),
+                 ("PANEL", lambda: orb_cmds.put(("panel",)),
+                  "Open the Optimus control panel"),
+                 ("MUTE", self.mute, "Mute / unmute the voice"),
+                 ("STYLE", lambda: self.expand(
+                     "custom", (1400, 26, 60, 32)),
+                  "Customise colours, fonts, styles, core"),
+                 ("SET", self.toggle_settings, "Dashboard settings"),
+                 ("EXIT", self.close, "Back to the desktop  (Esc)")]
+        x = 1880
+        for label, fn, tip in reversed(items):
+            wid = 30 + len(label) * 8
+            x -= wid
+            self.button(x, 26, wid, 32, label, fn, tip=tip, size=10,
+                        active=(label == "SET" and self.settings_open))
+            x -= 8
+        self.L(40, 78, 1880, 78, self.dim(0.3))
+
+    def g_exp(self, snap):
+        e = self.exp
+        if e["id"] == "custom" and self.peek_until > time.time():
+            self.button(1700, 100, 160, 32, "SHOW PANEL", self.unpeek,
+                        size=10)
+            return
+        x, y, w, h = self.exp_rect(e)
+        if e["id"] != "custom":
+            self.R(0, 0, 1920, 1080, "", "#000000", 0, "gray25")
+        self.R(x, y, w, h, self.pa, self.pfill, 2)
+        k = 24
+        for cx_, cy_, dx, dy in ((x, y, 1, 1), (x + w, y, -1, 1),
+                                 (x, y + h, 1, -1), (x + w, y + h, -1, -1)):
+            self.L(cx_, cy_, cx_ + dx * k, cy_, self.pa, 3)
+            self.L(cx_, cy_, cx_, cy_ + dy * k, self.pa, 3)
+        self.txt(x + 30, y + 30, TITLES.get(e["id"].replace("_t", ""),
+                                            e["id"]).upper(), 15, self.pa,
+                 "w", "b")
+        self.L(x + 30, y + 54, x + w - 30, y + 54, self.dim(0.3))
+        self.button(x + w - 110, y + 14, 80, 32, "CLOSE", self.collapse,
+                    size=11, tip="Close  (Esc)")
+        key = e["id"].replace("_t", "")
+        getattr(self, "detail_" + key)(x, y, w, h, snap)
+
+    def hero(self, snap):
+        """The still parts of the core: sector outlines, labels, values.
+        (The spinning parts are canvas items moved by fx_update.)"""
+        now = snap.get("now") or {}
+        gpu = snap.get("gpu") or {}
+        cpu = now.get("cpu", 0.0)
+        ram = now.get("ram", 0.0)
+        gpu_u = gpu.get("util")
+        gpu_u = gpu_u if _finite(gpu_u) else 0.0
+        self.fx_t.update({"cpu": cpu, "gpu": gpu_u, "ram": ram})
+        cx, cy = 960, 556
+        r1, r2 = 262, 322
+
+        def sector_at(mx, my):
+            d = math.hypot(mx - cx, my - cy)
+            if not (r1 <= d <= r2):
+                return None
+            return int((math.degrees(math.atan2(mx - cx, -(my - cy)))
+                        % 360.0) // 36)
+
+        self.graphs.append((cx - r2, cy - r2, 2 * r2, 2 * r2,
+                            lambda mx, my: sector_at(mx, my)))
+        hot_i = sector_at(self.mx, self.my)
+        for i, (label, key) in enumerate(SECTORS):
+            a0, a1 = i * 36 + 1.6, (i + 1) * 36 - 1.6
+            hot = (hot_i == i)
+            value, pct, sub = self.sector_info(key, snap)
+            self.fx_t["sec" + key] = pct
+            pts = self.sector_pts(cx, cy, r1, r2, a0, a1)
+            if hot:
+                self.poly(pts, "", self.pa, 0, "gray25")
+            self.poly(pts, self.pa if hot else self.dim(0.42), "", 1)
+            mid = math.radians((a0 + a1) / 2)
+            rm = (r1 + r2) / 2 + 3
+            tx, ty = cx + rm * math.sin(mid), cy - rm * math.cos(mid)
+            self.txt(tx, ty - 9, label, 9, self.pa if hot else HUD_DIM,
+                     "center", "b")
+            self.txt(tx, ty + 8, value, 12, HUD_TEXT, "center", "b")
+            if hot:
+                self.tips.append(([label, sub, "click to expand"],
+                                  self.mx, self.my))
+            mx_ = cx + (r1 + r2) / 2 * math.sin(mid)
+            my_ = cy - (r1 + r2) / 2 * math.cos(mid)
+            self.clicks.append((mx_ - 38, my_ - 30, 76, 60,
+                                (lambda kk=key, px_=mx_, py_=my_:
+                                 self.expand(kk, (px_ - 40, py_ - 30,
+                                                  80, 60)))))
+        status = "ALL SYSTEMS NOMINAL"
+        if cpu > 90 or gpu_u > 95 or ram > 92:
+            status = "HIGH LOAD"
+        if self.cfg["core"] in ("optimus", "minimal"):
+            self.txt(cx, cy + 96, "OPTIMUS", 10, self.pa, "center", "b")
+        self.txt(cx, cy + 134, status, 8, HUD_DIM, "center")
+
+    def clock(self, cx, y, now_dt):
+        text = now_dt.strftime("%I:%M:%S")
+        dw, dh, gap, colon = 24, 44, 9, 12
+        width = 6 * dw + 2 * colon + 7 * gap
+        x = cx - width / 2 - 18
+        color = mix_color(self.pa, "#ffffff", 0.78)
+        for ch in text:
+            if ch == ":":
+                for yy in (y + dh * 0.32, y + dh * 0.68):
+                    self.c.create_oval(self.px(x + 4) - 2, self.py(yy) - 2,
+                                       self.px(x + 4) + 2, self.py(yy) + 2,
+                                       fill=color, outline="")
+                x += colon + gap
+            else:
+                self.seg_digit(x, y, dw, dh, ch, color)
+                x += dw + gap
+        self.txt(x + 4, y + dh - 5, now_dt.strftime("%p"), 12, self.pa,
+                 "w", "b")
+
+    def seg_digit(self, x, y, w, h, ch, color):
+        t = 3
+        segs = {"a": (x + t, y, x + w - t, y),
+                "b": (x + w, y + t, x + w, y + h / 2 - 2),
+                "c": (x + w, y + h / 2 + 2, x + w, y + h - t),
+                "d": (x + t, y + h, x + w - t, y + h),
+                "e": (x, y + h / 2 + 2, x, y + h - t),
+                "f": (x, y + t, x, y + h / 2 - 2),
+                "g": (x + t, y + h / 2, x + w - t, y + h / 2)}
+        lit = SEG.get(ch, "")
+        for name, (x0, y0, x1, y1) in segs.items():
+            if name in lit:
+                self.L(x0, y0, x1, y1, mix_color(HUD_BG, color, 0.3), 5)
+                self.L(x0, y0, x1, y1, color, 2)
+            else:
+                self.L(x0, y0, x1, y1, self.dim(0.1), 2)
+
+
+# ---------------- voice commands for the dashboard and vitals ----------------
+def hud_command(t, words):
+    if any(p in t for p in ("open dashboard", "show dashboard",
+                            "open the dashboard", "show the dashboard",
+                            "open hud", "show hud", "command deck",
+                            "show my stats", "show system stats",
+                            "open system dashboard", "show vitals",
+                            "show laptop vitals")):
+        orb_cmds.put(("hud", "open", None))
+        return "Opening the command deck."
+    if any(p in t for p in ("screen time", "usage stats",
+                            "app usage", "show my usage")) and any(
+            w in words for w in ("show", "open", "display")):
+        orb_cmds.put(("hud", "open", "screen"))
+        return "Here's your screen time."
+    if any(p in t for p in ("close dashboard", "hide dashboard",
+                            "close the dashboard", "close hud",
+                            "exit dashboard", "close command deck")):
+        orb_cmds.put(("hud", "close", None))
+        return "Dashboard closed."
+    if any(p in t for p in ("how long have i been", "how long was i on",
+                            "how much screen time", "my screen time",
+                            "how long is my laptop been", "how long was my "
+                            "laptop locked", "how long has my laptop been "
+                            "locked", "how long have i used")):
+        if usage is None:
+            return "I'm not tracking screen time yet."
+        s = usage.summary()
+        parts = ["You've been on your laptop for %s today, %s of it "
+                 "actively." % (fmt_dur(s["unlocked"]), fmt_dur(s["active"]))]
+        if s["locked"] > 60:
+            parts.append("It was locked for %s." % fmt_dur(s["locked"]))
+        top = usage.top_apps(1, 1)
+        if top and top[0][0] != "Other":
+            parts.append("Most of your time went to %s." % top[0][0])
+        return parts
+    if any(p in t for p in ("cpu temperature", "gpu temperature",
+                            "how hot is my", "laptop temperature",
+                            "how hot is the laptop", "cpu temp", "gpu temp",
+                            "temperature of my laptop")):
+        if vitals is None:
+            return "I can't read the sensors right now."
+        vitals.touch()
+        for _ in range(6):
+            time.sleep(1.0)
+            if vitals.now.get("ctemp") is not None or _finite(
+                    vitals.gpu.get("temp")):
+                break
+        ct, gt = vitals.now.get("ctemp"), vitals.gpu.get("temp")
+        bits = []
+        if ct is not None:
+            bits.append("The processor is at %d degrees." % round(ct))
+        if _finite(gt):
+            bits.append("The graphics card is at %d degrees." % round(gt))
+        return bits or ("I can't read a temperature sensor on this laptop. "
+                        "LibreHardwareMonitor running in the background "
+                        "would fix that.")
+    return None
 
 
 # ======================== start up and main loop ========================
@@ -8592,6 +12351,10 @@ def brain_error_detail(error):
 def process_command(command):
     """Run one command, spoken or typed. Returns False when the chat ends."""
     command = expand_phrase(command)
+    try:
+        memory_observe(command)
+    except Exception as error:
+        print("Memory note skipped:", error)
     if (ends_with_phrase(command, SHUTDOWN_PHRASES, 3)
             and not any(w in command.split() for w in PC_WORDS)):
         say(farewell())
@@ -8674,6 +12437,8 @@ if __name__ == "__main__":
     threading.Thread(target=hotkey_loop, daemon=True).start()
     threading.Thread(target=overlay_loop, daemon=True).start()
     threading.Thread(target=ensure_logo_pack, daemon=True).start()
+    start_memory()
+    start_vitals(on_unlock=lambda: orb_cmds.put(("hud", "unlock", None)))
     start_tray()
 
     print("Loading the voice...")
