@@ -4262,7 +4262,7 @@ def install_hero_logos():
                 raw = _b64.b64decode("".join(data))
                 with open(path, "wb") as f:
                     f.write(raw)
-        if HERO_LOGO_DATA and not settings.get("logo_file") and not settings.get("hero_set"):
+        if not settings.get("logo_file") and not settings.get("hero_set"):
             settings["hero_set"] = True
             save_setting("logo_file", "logos/hero_06_avengers.png")
     except Exception as error:
@@ -4531,7 +4531,7 @@ def remove_shortcut(kind):
 
 
 # ======================== older copies and old shortcuts ========================
-APP_VERSION = "15"
+APP_VERSION = "16"
 
 
 def _is_optimus_script(path, cwd=None):
@@ -4648,7 +4648,7 @@ def already_running():
         kernel = ctypes.windll.kernel32
         kernel.CreateMutexW.restype = ctypes.c_void_p
         _instance_handle = kernel.CreateMutexW(
-            None, False, "Local\\OptimusAssistantSingleton15")
+            None, False, "Local\\OptimusAssistantSingleton16")
         if kernel.GetLastError() == 183:        # ERROR_ALREADY_EXISTS
             return True
     except Exception:
@@ -4727,7 +4727,7 @@ def overlay_loop():
             print("Flying cursor unavailable:", error)
             cursor_fx = None
         screen_fx = ScreenFX(root)
-        hud = HudScreen(root)
+        hud = DeckHud(root, HudScreen)
         if settings.get("hud_on_start", True):
             root.after(1200, lambda: hud.open(reason="start"))
         ui = {"size": max(90, min(300, int(settings.get("orb_size",
@@ -12247,6 +12247,299 @@ class HudScreen:
 
 
 # ---------------- voice commands for the dashboard and vitals ----------------
+# ======================== the Qt interface (optimus_deck.py) ========================
+class DeckHud:
+    """Starts the Qt Command Deck (optimus_deck.py) as its own process and
+    talks to it over a local socket. If PySide6 is missing, or the deck keeps
+    crashing, it quietly uses the older built-in dashboard instead."""
+
+    def __init__(self, root, fallback_cls):
+        self.root = root
+        self.fb = fallback_cls(root)
+        self.path = os.path.join(BASE_DIR, "optimus_deck.py")
+        self.proc = None
+        self.srv = None
+        self.conn = None
+        self.visible = False
+        self.want_open = None
+        self.last_close = 0.0
+        self.crashes = []
+        self.lock = threading.Lock()
+        self.use_fb = False
+        try:
+            import importlib.util
+            if not os.path.exists(self.path):
+                self.use_fb = True
+                print("optimus_deck.py not found - using the built-in dashboard.")
+            elif importlib.util.find_spec("PySide6") is None:
+                self.use_fb = True
+                print("PySide6 not installed - using the built-in dashboard. "
+                      "For the new interface run:  pip install PySide6-Essentials")
+        except Exception:
+            self.use_fb = True
+        if not self.use_fb:
+            try:
+                self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                self.srv.bind(("127.0.0.1", 0))
+                self.srv.listen(1)
+                self.port = self.srv.getsockname()[1]
+                threading.Thread(target=self.accept_loop, daemon=True).start()
+                threading.Thread(target=self.snap_loop, daemon=True).start()
+                threading.Thread(target=self.event_loop, daemon=True).start()
+                threading.Thread(target=self.watch_loop, daemon=True).start()
+            except Exception:
+                log_problem("the deck server")
+                self.use_fb = True
+
+    # ---- the interface the rest of Optimus uses
+    def busy(self):
+        return self.fb.busy() if self.use_fb else self.visible
+
+    def open(self, page=None, reason=""):
+        if self.use_fb:
+            return self.fb.open(page, reason)
+        self.want_open = page if isinstance(page, str) else ""
+        self.visible = True
+        if self.alive():
+            self.send({"t": "raise"})
+            if page:
+                self.send({"t": "popup", "key": page})
+            self.want_open = None
+            if vitals is not None:
+                vitals.touch()
+        else:
+            self.launch()
+
+    def close(self):
+        if self.use_fb:
+            return self.fb.close()
+        self.send({"t": "hide"})
+        self.visible = False
+        self.want_open = None
+        self.last_close = time.time()
+
+    def toggle(self):
+        if self.use_fb:
+            return self.fb.toggle()
+        if self.visible:
+            self.close()
+        else:
+            self.open()
+
+    # ---- process handling
+    def alive(self):
+        return (self.proc is not None and self.proc.poll() is None
+                and self.conn is not None)
+
+    def launch(self):
+        with self.lock:
+            if self.proc is not None and self.proc.poll() is None:
+                return
+            try:
+                exe = launcher_exe()
+                flags = 0x08000000 if os.name == "nt" else 0
+                self.proc = subprocess.Popen(
+                    [exe, self.path, "--port", str(self.port)],
+                    cwd=BASE_DIR, creationflags=flags)
+            except Exception:
+                log_problem("starting the deck")
+                self.fail_over()
+
+    def fail_over(self):
+        self.use_fb = True
+        print("The new interface could not start - using the built-in dashboard.")
+        if self.visible:
+            self.visible = False
+            self.root.after(100, lambda: self.fb.open(reason="start"))
+
+    def watch_loop(self):
+        while True:
+            time.sleep(1.0)
+            p = self.proc
+            if p is not None and p.poll() is not None:
+                code = p.returncode
+                self.proc = None
+                self.conn = None
+                was = self.visible
+                self.visible = False
+                if code not in (0, None):
+                    now = time.time()
+                    self.crashes = [t for t in self.crashes if now - t < 20] + [now]
+                    if len(self.crashes) >= 2:
+                        self.fail_over()
+                        continue
+                    if was:
+                        self.open()
+
+    def accept_loop(self):
+        while True:
+            try:
+                c, _ = self.srv.accept()
+            except Exception:
+                time.sleep(1)
+                continue
+            try:
+                c.settimeout(None)
+                self.conn = c
+                self.send(self.hello())
+                if self.want_open is not None:
+                    self.send({"t": "raise"})
+                    if self.want_open:
+                        self.send({"t": "popup", "key": self.want_open})
+                    self.want_open = None
+                    if vitals is not None:
+                        vitals.touch()
+                self.read_loop(c)
+            except Exception:
+                pass
+            finally:
+                if self.conn is c:
+                    self.conn = None
+                    self.visible = False
+                try:
+                    c.close()
+                except Exception:
+                    pass
+
+    def send(self, obj):
+        c = self.conn
+        if c is None:
+            return
+        try:
+            c.sendall((json.dumps(obj, default=str) + "\n").encode("utf-8"))
+        except Exception:
+            pass
+
+    def hello(self):
+        return {"t": "hello", "version": APP_VERSION, "user": USER_NAME,
+                "voices": list(VOICE_STYLES), "modes": list(MODES),
+                "orb_styles": list(ORB_STYLES),
+                "settings": {
+                    "headphones": bool(settings.get("headphones", HEADPHONES_MODE)),
+                    "voice_lock": bool(lock_enabled()),
+                    "voice_speed": float(settings.get("voice_speed", 1.0)),
+                    "mode": settings.get("mode", "normal"),
+                    "voice_style": current_style(),
+                    "orb_style": settings.get("orb_style", ORB_STYLE),
+                    "orb_size": int(settings.get("orb_size", ORB_SIZE)),
+                    "hud_on_start": bool(settings.get("hud_on_start", True)),
+                    "hud_on_unlock": bool(settings.get("hud_on_unlock", True))}}
+
+    def read_loop(self, c):
+        buf = b""
+        while True:
+            data = c.recv(65536)
+            if not data:
+                return
+            buf += data
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                if line.strip():
+                    try:
+                        self.handle(json.loads(line.decode("utf-8", "replace")))
+                    except Exception:
+                        log_problem("a message from the deck")
+
+    SETTABLE = {"headphones", "voice_lock", "voice_speed", "mode",
+                "voice_style", "hud_on_start", "hud_on_unlock"}
+
+    def handle(self, m):
+        t = m.get("t")
+        if t == "vis":
+            self.visible = bool(m.get("v"))
+            if self.visible and vitals is not None:
+                vitals.touch()
+            if not self.visible:
+                self.last_close = time.time()
+        elif t == "set":
+            k, v = m.get("k"), m.get("v")
+            if k in self.SETTABLE:
+                save_setting(k, v)
+            elif k == "orb_style" and v in ORB_STYLES:
+                orb_cmds.put(("style", v))
+            elif k == "orb_size":
+                orb_cmds.put(("size_to", int(v)))
+        elif t == "orb":
+            cmd = m.get("cmd") or []
+            if cmd and cmd[0] == "visible":
+                orb_cmds.put(("visible", bool(cmd[1])))
+        elif t == "typed":
+            text = str(m.get("text", "")).strip()
+            if text:
+                log_event("typed", text)
+                typed_queue.put((text, bool(m.get("speak", True))))
+        elif t == "act":
+            a = m.get("a")
+            if a == "wake":
+                wake_queue.put("wake")
+            elif a == "stop":
+                stop_speaking()
+            elif a == "mute":
+                toggle_mute_state()
+                apply_mute_icon()
+            elif a == "screenshot":
+                typed_queue.put(("take a screenshot", True))
+            elif a == "taskmgr":
+                subprocess.Popen(["taskmgr"])
+            elif a == "lockpc":
+                ctypes.windll.user32.LockWorkStation()
+            elif a == "panel":
+                orb_cmds.put(("panel",))
+
+    # ---- live data
+    def snapshot(self):
+        v = vitals
+        vit = {}
+        if v is not None:
+            with v.lock:
+                now = dict(v.now)
+                now["cores"] = list(v.cores)
+                vit = {"now": now, "gpu": dict(v.gpu), "drives": list(v.drives),
+                       "procs": list(v.procs), "net": dict(v.net),
+                       "static": dict(v.static),
+                       "h": {k: list(d) for k, d in v.h.items()}}
+        use = {}
+        try:
+            sm = usage.summary()
+            use = {"sum": {k: x for k, x in sm.items()
+                           if k not in ("events", "hours")},
+                   "week": usage.week(), "apps1": usage.top_apps(1),
+                   "apps7": usage.top_apps(7),
+                   "timeline": build_timeline(sm["events"], time.time())}
+        except Exception:
+            pass
+        try:
+            mem = memory_stats()
+        except Exception:
+            mem = {}
+        return {"t": "snap", "vit": vit, "use": use, "mem": mem,
+                "st": {"muted": bool(state["muted"]),
+                       "lock": bool(lock_enabled()),
+                       "mode": settings.get("mode", "normal"),
+                       "headphones": bool(settings.get("headphones", False))},
+                "now": time.time()}
+
+    def snap_loop(self):
+        while True:
+            time.sleep(0.5)
+            if self.conn is not None and self.visible:
+                try:
+                    if vitals is not None:
+                        vitals.touch()
+                    self.send(self.snapshot())
+                except Exception:
+                    log_problem("a deck snapshot")
+
+    def event_loop(self):
+        q = queue.Queue()
+        chat_listeners.append(q)
+        while True:
+            kind, text = q.get()
+            if self.conn is not None:
+                self.send({"t": "event", "kind": kind, "text": text})
+
+
+
 def hud_command(t, words):
     if any(p in t for p in ("open dashboard", "show dashboard",
                             "open the dashboard", "show the dashboard",

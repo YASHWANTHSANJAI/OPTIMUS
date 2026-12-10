@@ -36,3 +36,13 @@ Thumbs.db
 ipc_port.txt
 *.backup
 settings.json.tmp
+
+# private data Optimus saves about you
+conversation_log.json
+facts.json
+usage_log.json
+*.tmp
+
+# Command Deck local files
+deck_style.json
+deck.log

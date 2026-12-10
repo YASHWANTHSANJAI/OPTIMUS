@@ -1,180 +1,159 @@
+<div align="center">
+
 # OPTIMUS
 
-**A voice assistant for Windows with a floating logo orb, a full control panel and a cinematic, Marvel-inspired look.**
+**A Windows voice assistant with a fully customisable Qt "Command Deck" dashboard.**
 
-Say "Optimus", ask for something, and it answers out loud. It runs mostly on your own PC (local speech recognition, local voices, a local AI model through Ollama), and can optionally use Claude when you add an API key.
+Local speech recognition · natural voices · long-term memory · live laptop vitals · screen-time analytics
 
-> Status: personal project, actively developed. Windows only.
+![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0b0f14?style=flat-square)
+![Python](https://img.shields.io/badge/python-3.10%2B-0b0f14?style=flat-square)
+![Runs locally](https://img.shields.io/badge/runs-locally-0b0f14?style=flat-square)
+![Licence](https://img.shields.io/badge/licence-MIT-0b0f14?style=flat-square)
 
----
+<img src="docs/dashboard.png" alt="Optimus Command Deck" width="100%">
 
-## Contents
-1. [Features](#features)
-2. [How it works](#how-it-works)
-3. [Requirements](#requirements)
-4. [Installation](#installation)
-5. [First run](#first-run)
-6. [Using Optimus](#using-optimus)
-7. [The control panel](#the-control-panel)
-8. [Settings and customisation](#settings-and-customisation)
-9. [Hotkeys](#hotkeys)
-10. [Optional extras](#optional-extras)
-11. [Files Optimus creates](#files-optimus-creates)
-12. [Troubleshooting](#troubleshooting)
-13. [Privacy](#privacy)
-14. [Project layout and roadmap](#project-layout-and-roadmap)
-15. [Credits and licence](#credits-and-licence)
+<sub>The Command Deck (sample data). Colours, fonts, backgrounds, panel frames and the centre core all change live.</sub>
+
+</div>
 
 ---
 
-## Features
+## At a glance
 
-**Voice**
-- Wake word ("Optimus") or a hold-to-talk key
-- Local speech recognition with faster-whisper
-- Natural voices with Kokoro, with 16 built-in voice packs and effects
-- Adjustable microphone sensitivity, speaking speed and voice style
-- Stop Optimus mid-sentence by tapping your talk key
-- Optional **voice lock**: only your voice is accepted (sherpa-onnx speaker model)
+| | |
+|---|---|
+| 🎙️ **Voice** | Say "Optimus", ask anything. Speech-to-text and voices run on your own PC. |
+| 🧠 **Memory** | Remembers what you told it yesterday, after restarts. Learns lasting facts about you. |
+| 🖥️ **Command Deck** | Windowed or fullscreen HUD: radar, pie charts, segmented gauges, graphs for CPU, GPU, RAM, temperatures, network, disk, screen time, apps. |
+| 🎨 **Style Studio** | 26 themes + custom colours, 10 backgrounds (or your own image), 6 frame styles, 8 centre cores, any installed font plus 27 bundled. |
+| ⌨️ **All in one window** | Console, voice, orb and settings pages next to the dashboard. |
+| 🔒 **Private** | Nothing leaves your laptop unless you add an API key or ask for the weather or news. |
+| ⚡ **Smooth** | Cached layers, anti-aliased Qt painting, its own process, 30 or 60 fps. |
 
-**Brain**
-- Local AI through Ollama, no cloud needed
-- Optional online brain with Claude (add an API key file)
-- Built-in skills: time, weather, timers and alarms, to-do list, notes and memory, screenshots, battery and system status, opening apps and files, media and volume control, web search and news
+---
 
-**Long-term memory**
-- Every chat is saved on your own PC, so Optimus remembers what you said yesterday, after restarts and new days
-- Learns lasting facts about you (studies, plans, deadlines, preferences) and uses them in answers
-- Ask "what did I tell you yesterday?" or "what do you remember about me?"; say "forget everything" to wipe it
+## The Command Deck
 
-**Command Deck dashboard (fully customisable)**
-- Full-screen HUD with live CPU, GPU, memory, temperatures, network, disk and top processes
-- Interactive graphs and pie charts: hover for values, click slices, switch 1/3/5 minute ranges
-- Screen time today, locked vs unlocked time, app usage, weekly chart, hourly activity and a lock/unlock timeline
-- It is the main face of the app: launching Optimus, the tray icon or a second shortcut click all open it (control panel: PANEL button or Ctrl + Alt + O)
-- Opens at start-up and whenever you unlock or wake the laptop (switch off with the SET button); Ctrl + Alt + D or "open dashboard" toggles it
-- STYLE button: 8 colour themes plus custom colour swatches, 5 background tones, fonts and text size, 4 panel styles, 4 background grids, 5 spinning-core styles (Optimus, Reactor, Radar, Readout, Minimal), ring effects, clock style, particles, animation speed, 30/60 fps, and show/hide columns. Everything applies live and is saved
-- 60 fps animation engine: only the moving parts are nudged each frame and the page refreshes one group at a time
+Panels on both sides, a ring of ten sectors in the middle. Hover for values, **click any panel or sector** for a detail view with facts and history.
 
-**Screen awareness**
-- Take a screenshot and ask "what's on my screen?" (OCR reads the text for you)
+<table>
+<tr>
+<td width="50%"><img src="docs/detail-processor.png" alt="Processor detail"><br><sub><b>Processor</b> · load, per-core bars, clock, history</sub></td>
+<td width="50%"><img src="docs/detail-apps.png" alt="App usage detail"><br><sub><b>App usage</b> · pie chart and per-app time</sub></td>
+</tr>
+</table>
 
-**Floating orb**
-- Always-on-top, click-through-safe logo orb you can drag and resize
-- Reacts to state: idle, listening, thinking, speaking, muted
-- Voice waves, orbit sparks, particles and ripples
-- 14 colour themes, a drifting Spectrum theme, and a Custom theme with your own two colours
-- Per-mood colours, ring style, logo size, spin, bounce, opacity and more
+### Style Studio (Ctrl+S)
 
-**Control panel**
-- Black and matte-purple minimalist design with a customisable accent colour
-- Console (type commands), Emblems, Orb, Cursor, Voice, Hotkeys, Presets and Settings pages
-- Draggable scroll bar, smooth page transitions, quiet quote line
+<img src="docs/style-studio.png" alt="Style Studio" width="100%">
 
-**Emblems**
-- Built-in original emblem pack
-- Add your own PNG/JPG logos, or import a whole sheet of logos on a white background and it cuts them apart automatically
-- The chosen emblem becomes your orb, tray icon, window icon and desktop icon
+| Setting | Options |
+|---|---|
+| Colour theme | 26 themes, or **Custom** (any two colours) |
+| Background | Blueprint grid, Theme gradient, Radial glow, Circuit, Hex lattice, Starfield, Aurora blobs, Scanlines, Deep black, **your own image** |
+| Fonts | Any installed font for text, numbers and code, plus 27 bundled fonts; text size 80 – 140% |
+| Panel frames | Tech frame, Chamfer, Box, Glass, Brackets, Minimal |
+| Centre core | Segmented, Optimus, Reactor, Radar, Orbit, Pulse, Readout, Minimal |
+| Effects | Line weight, glow, panel fill, animation speed, ring segments |
+| Layout | Left / right columns, top ruler, edge rulers, fullscreen / maximised / windowed |
 
-**Cinematic screen effects ("Assemble")**
-- Five full-screen scenes drawn in your orb colours: Vibranium Pulse, Hex Grid, Cinema Title, Orbit Lock, Converge
-- Plays from the Assemble button, a hotkey, or at startup
+<img src="docs/themes.png" alt="Six example looks" width="100%">
 
-**Cursor**
-- Optional hero pointer and trail effects, only inside Optimus windows by default
+<sub>Six combinations of the options above (sample data).</sub>
 
-**Shortcuts and automation**
-- Global hotkeys for any action
-- Custom missions: a key combination that runs any command
-- Custom phrases: say a short phrase to run a longer command
-- Presets that apply a theme, voice, orbit and mode in one click
+<img src="docs/cores.png" alt="The eight centre cores" width="100%">
 
-**App feel**
-- Desktop, Start menu and startup shortcuts from inside the panel
-- Launching it a second time simply opens the running copy's control panel
+<sub>The eight centre cores.</sub>
+
+<table>
+<tr>
+<td width="50%"><img src="docs/console.png" alt="Console page"></td>
+<td width="50%"><img src="docs/voice-orb.png" alt="Voice and orb page"></td>
+</tr>
+</table>
 
 ---
 
 ## How it works
 
-```
- microphone ──► voice detection ──► faster-whisper (speech to text)
-                                          │
-                       (optional) voice lock check (sherpa-onnx)
-                                          │
-                                          ▼
-                    command router ── built-in skills (time, apps, files…)
-                                          │ otherwise
-                                          ▼
-                       brain: Ollama (local)  or  Claude (online, optional)
-                                          │
-                                          ▼
-                     Kokoro text to speech ──► speakers
-                                          │
-                        orb + panel animate with the audio level
+```mermaid
+flowchart LR
+    MIC([Microphone]) --> VAD[Voice detection]
+    VAD --> STT[faster-whisper<br/>speech to text]
+    STT --> LOCK{Voice lock<br/>optional}
+    LOCK --> ROUTER[Command router]
+    ROUTER -->|built-in skills| SKILLS[Time · apps · files · timers<br/>screenshots · media · system]
+    ROUTER -->|otherwise| BRAIN[Brain<br/>Ollama local or Claude online]
+    MEM[(Long-term memory)] <--> BRAIN
+    SKILLS --> TTS[Kokoro<br/>text to speech]
+    BRAIN --> TTS
+    TTS --> SPK([Speakers])
+    TTS -.audio level.-> UI[Orb · Command Deck]
 ```
 
-Everything is in a single Python file for now (`optimus.py`). The user interface runs in Tkinter, the tray icon uses pystray.
+The assistant is `optimus.py`. The interface is a separate Qt program, `optimus_deck.py`, started by the assistant and connected over a local socket, so its animation never competes with the voice. If PySide6 is missing, Optimus falls back to its older built-in dashboard.
 
 ---
 
-## Requirements
+## Features
 
-- Windows 10 or 11
-- Python 3.10 or newer (tick "Add Python to PATH" when installing)
-- A working microphone and speakers
-- About 3 GB of free disk space for models
-- Optional: an NVIDIA GPU makes speech recognition faster (CPU works fine)
-- Optional: [Ollama](https://ollama.com) for the local brain
+<details open>
+<summary><b>Voice and brain</b></summary>
+
+- Wake word ("Optimus") or a hold-to-talk key; stop it mid-sentence by tapping the talk key
+- Local speech recognition (faster-whisper), natural voices (Kokoro, 16 voice packs)
+- Optional **voice lock**: only your voice is accepted (sherpa-onnx speaker model)
+- Local AI through Ollama, or the online brain with Claude (add an API key file)
+- Skills: time, weather, timers and alarms, to-do list, notes, screenshots + "what's on my screen?" (OCR), battery and system status, opening apps and files, media and volume control, web search and news
+</details>
+
+<details open>
+<summary><b>Long-term memory</b></summary>
+
+- Every chat is saved on your own PC, so Optimus remembers what you said yesterday, after restarts and new days
+- Learns lasting facts about you (studies, plans, deadlines, preferences) and uses them in answers
+- Ask "what did I tell you yesterday?" or "what do you remember about me?"; say "forget everything" to wipe it
+</details>
+
+<details>
+<summary><b>Floating orb, emblems and effects</b></summary>
+
+- Always-on-top logo orb you can drag and resize; reacts to idle, listening, thinking, speaking and muted
+- Voice waves, orbit sparks, particles, ripples; 14 colour themes, a drifting Spectrum theme and Custom colours
+- Use your own PNG/JPG emblem, or import a whole sheet of logos and it cuts them apart automatically
+- Five cinematic full-screen "Assemble" scenes in your orb colours
+- Optional pointer and trail effects
+</details>
+
+<details>
+<summary><b>Control panel, hotkeys and automation</b></summary>
+
+- Classic control panel pages: Console, Emblems, Orb, Cursor, Voice, Hotkeys, Presets, Settings (the new Command Deck also has Console, Voice & Orb and Settings pages)
+- Global hotkeys, custom missions (a key combination runs any command), custom phrases, one-click presets
+- Desktop, Start menu and startup shortcuts from inside the panel
+- Launching it a second time simply opens the running copy
+</details>
 
 ---
 
-## Installation
+## Quick start
 
-1. **Get the code**
-   ```
-   git clone https://github.com/YASHWANTHSANJAI/OPTIMUS.git
-   cd OPTIMUS
-   ```
-   (Or download the ZIP from GitHub and unzip it.)
+**Requirements:** Windows 10/11 · Python 3.10+ (tick "Add Python to PATH") · microphone and speakers · about 3 GB free for models · optional NVIDIA GPU · optional [Ollama](https://ollama.com)
 
-2. **Install the Python packages**
-   ```
-   pip install -r requirements.txt
-   ```
-
-3. **Download the voice files** and put them in the same folder as `optimus.py`:
-   - `kokoro-v1.0.onnx` (or the smaller `kokoro-v1.0.int8.onnx`)
-   - `voices-v1.0.bin`
-
-   Both come from the kokoro-onnx project's releases page.
-
-4. **(Optional) Voice lock**: put a speaker model named `speaker_model.onnx` in the same folder, then enrol your voice from the assistant.
-
-5. **(Optional) Local brain**: install Ollama, then pull a model, for example:
-   ```
-   ollama pull llama3.2
-   ```
-
----
-
-## First run
-
-```
+```bash
+git clone https://github.com/YASHWANTHSANJAI/OPTIMUS.git
+cd OPTIMUS
+pip install -r requirements.txt
 python optimus.py
 ```
 
-- The first start downloads the speech model, so give it a minute.
-- The orb appears on screen and a tray icon is added near the clock.
-- Say **"Optimus, what time is it?"**, or type the same thing in the panel's Console.
-- To add a desktop icon: open the panel, go to **Settings**, and choose the deploy option. Or run:
-  ```
-  python optimus.py --make-shortcut
-  ```
+1. Download the voice files `kokoro-v1.0.onnx` (or the smaller `kokoro-v1.0.int8.onnx`) and `voices-v1.0.bin` from the kokoro-onnx releases page and put them next to `optimus.py`
+2. *(Optional)* Local brain: install Ollama, then `ollama pull llama3.2`
+3. *(Optional)* Voice lock: put a speaker model named `speaker_model.onnx` next to the program and enrol your voice
+4. The first start downloads the speech model, so give it a minute. The dashboard opens, then say **"Optimus, what time is it?"**
 
-### Command line options
-
-| Option | What it does |
+| Command line option | What it does |
 |---|---|
 | `--panel` | Opens the control panel on start |
 | `--make-shortcut` | Adds Desktop and Start menu shortcuts, then exits |
@@ -182,81 +161,58 @@ python optimus.py
 
 ---
 
-## Using Optimus
+## Quick start
 
-Some things to try:
+**Requirements:** Windows 10/11 · Python 3.10+ (tick "Add Python to PATH") · microphone and speakers · about 3 GB free for models · optional NVIDIA GPU · optional [Ollama](https://ollama.com)
 
-- "Optimus, what's the weather?"
-- "Optimus, set a timer for ten minutes."
-- "Optimus, take a screenshot." then "What's on my screen?"
-- "Optimus, minimize this window."
-- "Optimus, volume up."
-- "Optimus, open Chrome."
-- "Optimus, remind me to call home at six."
-- "Optimus, change your voice to Nova."
+```bash
+git clone https://github.com/YASHWANTHSANJAI/OPTIMUS.git
+cd OPTIMUS
+pip install -r requirements.txt
+python optimus.py
+```
 
-You can also type any of these into the panel's Console page. It runs them exactly like your voice.
+1. Download the voice files `kokoro-v1.0.onnx` (or the smaller `kokoro-v1.0.int8.onnx`) and `voices-v1.0.bin` from the kokoro-onnx releases page and put them next to `optimus.py`
+2. *(Optional)* Local brain: install Ollama, then `ollama pull llama3.2`
+3. *(Optional)* Voice lock: put a speaker model named `speaker_model.onnx` next to the program and enrol your voice
+4. The first start downloads the speech model, so give it a minute. The Command Deck opens, then say **"Optimus, what time is it?"**
 
----
+Preview the interface alone with sample data: `python optimus_deck.py --demo`
 
-## The control panel
-
-Open it from the tray icon, the orb's right-click menu, or the hotkey.
-
-| Page | What you do there |
+| Command line option | What it does |
 |---|---|
-| **Console** | Type commands, see the conversation, quick-command buttons |
-| **Emblems** | Choose your logo; add your own; import a sheet |
-| **Orb** | Orb, Colours, Orbit, Waves, Finish and Screen tabs |
-| **Cursor** | Pointer effect, size, trail and click bursts |
-| **Voice** | Voice packs, speed, microphone sensitivity, voice lock |
-| **Hotkeys** | Talk key, global shortcuts, custom missions, custom phrases |
-| **Presets** | One-click combinations of theme, voice and orbit |
-| **Settings** | Panel accent colour, shortcuts for the desktop, startup options |
+| `--panel` | Opens the classic control panel on start |
+| `--make-shortcut` | Adds Desktop and Start menu shortcuts, then exits |
+| `--import-logos "<path>"` | Cuts a sheet of logos into separate emblems, then exits |
+
+Keyboard in the deck: `F11` fullscreen · `Ctrl+S` Style Studio · `Ctrl+1..4` pages · `Esc` close a detail view.
 
 ---
 
-## Using your own logos
-This public version ships with a small set of original emblems only. To use any picture as your orb: open the control panel, go to **Emblems**, and choose **Add my own logo**. If you have a sheet of several logos on a white background, choose **Import sheet** and Optimus cuts them apart for you.
+## Try saying
 
----
-
-## Settings and customisation
-
-All settings are saved in `settings.json` next to the program. You can change almost everything from the panel, including:
-
-- Orb: style, size, opacity, logo size, spin, bounce, ring style, dust style and amount
-- Colours: 14 palettes, Spectrum, Custom, per-mood colours
-- Orbit: spark count, speed, size, tail length, shape (dot, diamond, star)
-- Voice waves: ring, bars, both or off, plus strength
-- Assemble animation: pick one scene, Random, or Off; optionally play one at startup
-- Panel: accent colour (Matte Purple, Vibranium Silver, Royal Blue, Emerald, Crimson, Antique Gold, Rose, or Custom), page glide, header shimmer
+> "Optimus, what's the weather?" · "set a timer for ten minutes" · "take a screenshot" then "what's on my screen?" · "open Chrome" · "volume up" · "remind me to call home at six" · "change your voice to Nova" · "open dashboard" · "how long have I used the screen today?" · "what did I tell you yesterday?"
 
 ---
 
 ## Hotkeys
 
-Defaults (all changeable in the panel):
+| Action | Shortcut | Action | Shortcut |
+|---|---|---|---|
+| **Open / close the dashboard** | `Ctrl+Alt+D` | Open the control panel | `Ctrl+Alt+O` |
+| Wake Optimus | `Ctrl+Alt+W` | Stop speaking | `Ctrl+Alt+S` |
+| Mute / unmute | `Ctrl+Alt+M` | Screenshot | `Ctrl+Alt+P` |
+| Flying cursor | `Ctrl+Alt+F` | Voice lock on / off | `Ctrl+Alt+L` |
+| Assemble animation | `Ctrl+Alt+A` | Hold-to-talk | Right `Ctrl` |
 
-| Action | Shortcut |
-|---|---|
-| Open the control panel | Ctrl + Alt + O |
-| Wake Optimus | Ctrl + Alt + W |
-| Stop speaking | Ctrl + Alt + S |
-| Mute / unmute | Ctrl + Alt + M |
-| Take a screenshot | Ctrl + Alt + P |
-| Show / hide the flying cursor | Ctrl + Alt + F |
-| Voice lock on / off | Ctrl + Alt + L |
-| Assemble animation | Ctrl + Alt + A |
-| Open / close the dashboard | Ctrl + Alt + D |
-
-The default hold-to-talk key is Right Ctrl.
+All changeable in the panel.
 
 ---
 
-## Optional extras
+<details>
+<summary><b>Optional extras (API key, Telegram)</b></summary>
 
-Create these plain-text files next to `optimus.py`. **Never commit them to Git.** They are already listed in `.gitignore`.
+Create these plain-text files next to `optimus.py`. **Never commit them to Git.** They are already in `.gitignore`.
 
 | File | Purpose |
 |---|---|
@@ -264,73 +220,54 @@ Create these plain-text files next to `optimus.py`. **Never commit them to Git.*
 | `telegram_token.txt` | Bot token for remote control by Telegram |
 | `telegram_secret.txt` | A pairing secret, so only you can pair your Telegram account |
 
-With Telegram set up you can send commands such as `/battery`, `/status`, `/screenshot`, `/lock` and `/say` from your phone.
+With Telegram set up you can send `/battery`, `/status`, `/screenshot`, `/lock` and `/say` from your phone.
+</details>
 
----
-
-## Files Optimus creates
+<details>
+<summary><b>Files Optimus creates</b></summary>
 
 | File / folder | Contents |
 |---|---|
-| `settings.json` | Your settings |
+| `settings.json` | Your settings, including the dashboard style |
 | `memory.json`, `todo.json`, `alarms.json` | Notes, to-dos and alarms |
-| `conversation_log.json`, `facts.json` | Your saved chats and the facts Optimus learned (local only) |
+| `conversation_log.json`, `facts.json` | Saved chats and learned facts (local only) |
 | `usage_log.json` | Screen time, locked time and app usage (local only) |
 | `voiceprint.npy` | Your enrolled voice for the voice lock |
 | `logos/` | Emblem images |
 | `optimus.log` | Log output when run without a console |
 | `index_cache.json` | Cached index of your files for fast "open X" |
+</details>
 
----
+<details>
+<summary><b>Troubleshooting</b></summary>
 
-## Troubleshooting
-
-- **It doesn't hear me:** raise the microphone sensitivity in the Voice page and check Windows' default input device.
-- **It hears itself:** use headphones, and turn on headphones mode.
-- **No voice or a robotic voice:** make sure the two Kokoro files are in the same folder as `optimus.py`. Without them it falls back to a basic Windows voice.
-- **Ollama errors:** start Ollama first, and confirm a model is installed with `ollama list`.
-- **Orb has a black box behind it:** update to the latest version of the file.
-- **The custom pointer doesn't change:** the Cursor page shows a status line. If it reports a problem, Optimus falls back to the normal pointer.
-- **A second copy won't start:** Optimus allows one copy. Launching again opens the running copy's panel. To restart, right-click the tray icon and choose Quit.
-- **Anything else:** look at `optimus.log`.
+- **It doesn't hear me:** raise the microphone sensitivity in the Voice page and check Windows' default input device
+- **It hears itself:** use headphones and turn on headphones mode
+- **Robotic or no voice:** make sure the two Kokoro files are next to `optimus.py`
+- **Ollama errors:** start Ollama first and check `ollama list`
+- **Dashboard stutters:** keep the laptop plugged in, set Windows power mode to *Best performance*, and in Settings turn on *Show frame rate* to see the real FPS. Choose 30 FPS if needed
+- **Old dashboard appears instead of the new one:** run `pip install PySide6-Essentials`. Errors are written to `deck.log`
+- **A second copy won't start:** only one copy runs; launching again opens the running one. To restart, right-click the tray icon and choose Quit
+- **Anything else:** look at `optimus.log`
+</details>
 
 ---
 
 ## Privacy
 
-- Speech recognition, voices and the default brain run on your computer.
-- Nothing is sent online unless you add an API key (Claude) or turn on Telegram, or ask for something that needs the internet, such as weather or news.
-- Your settings, memory and voiceprint stay in the program folder and are excluded from Git.
+- Speech recognition, voices and the default brain run on your computer
+- Nothing is sent online unless you add an API key (Claude), turn on Telegram, or ask for something that needs the internet (weather, news)
+- Settings, memory, chat history, screen-time data and voiceprint stay in the program folder and are excluded from Git
 
----
+## Roadmap
 
-## Project layout and roadmap
-
-Right now everything lives in one file:
-
-```
-OPTIMUS/
-├─ optimus.py          the whole program
-├─ requirements.txt    Python packages
-├─ README.md
-├─ LICENSE
-└─ .gitignore
-```
-
-Ideas for later:
-- Split the program into modules (voice, brain, orb, panel, hotkeys)
-- An installer or one-click setup script
-- More skills and plugin support
-- Automatic model download on first run
-
----
+- [ ] Split the program into modules (voice, brain, orb, dashboard, hotkeys)
+- [ ] Installer / one-click setup
+- [ ] Automatic model download on first run
+- [ ] More skills and plugin support
 
 ## Credits and licence
 
-Built by Yashwanth.
+Built by Yashwanth. Powered by [faster-whisper](https://github.com/SYSTRAN/faster-whisper), [kokoro-onnx](https://github.com/thewh1teagle/kokoro-onnx), [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx), [Ollama](https://ollama.com), [Pillow](https://python-pillow.org), [pystray](https://github.com/moses-palmer/pystray) and Tkinter. Released under the [MIT licence](LICENSE).
 
-Powered by [faster-whisper](https://github.com/SYSTRAN/faster-whisper), [kokoro-onnx](https://github.com/thewh1teagle/kokoro-onnx), [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx), [Ollama](https://ollama.com), [Pillow](https://python-pillow.org), [pystray](https://github.com/moses-palmer/pystray), and Python's Tkinter.
-
-Released under the [MIT licence](LICENSE).
-
-This is a fan-made personal project. It is not affiliated with, endorsed by or sponsored by Marvel or Disney. Marvel names and artwork belong to their respective owners and are not included in the public version.
+<sub>Personal project, not affiliated with or endorsed by Marvel or Disney. Marvel names and artwork are not included in the public version. Screenshots show sample data. Bundled fonts are under the SIL Open Font License (see `fonts/FONTS-LICENSE.txt`).</sub>

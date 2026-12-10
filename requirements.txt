@@ -12,3 +12,4 @@ pypdf
 rapidfuzz
 rapidocr-onnxruntime
 comtypes
+PySide6-Essentials

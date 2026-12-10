@@ -1,0 +1,5 @@
+The fonts in this folder (Orbitron, Rajdhani, Share Tech Mono, Exo 2, Oxanium, Chakra Petch,
+Saira, Michroma, Audiowide, Teko, Titillium Web, Aldrich, Electrolize, Russo One, Bai Jamjuree,
+Quantico, Jura, Space Mono, JetBrains Mono, Zen Dots, Tomorrow, Play) come from Google Fonts
+and are licensed under the SIL Open Font License 1.1 (https://openfontlicense.org).
+They may be used and redistributed freely with this software.
