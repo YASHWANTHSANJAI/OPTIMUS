@@ -73,6 +73,18 @@ Panels on both sides, a ring of ten sectors in the middle. Hover for values, **c
 </tr>
 </table>
 
+<img src="docs/settings.png" alt="Settings and subtitle customisation" width="100%">
+
+<sub>Settings: fully customisable subtitles (font, size, colour, effect, position, animation).</sub>
+
+<img src="docs/orb.png" alt="The floating orb in four states" width="100%">
+
+<sub>The floating orb: idle, listening, thinking and speaking.</sub>
+
+<img src="docs/startup-intro.png" alt="Start-up intro animation" width="100%">
+
+<sub>The start-up "All systems nominal" animation (three moments).</sub>
+
 ---
 
 ## How it works
