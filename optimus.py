@@ -326,6 +326,28 @@ VOICE_PACKS = {
     "droid": ("am_echo", "en-us", 1.0, "droid", "Droid", "robotic sidekick"),
     "radio": ("am_eric", "en-us", 1.0, "radio", "Radio", "crackly comms channel"),
     "titan": ("am_fenrir", "en-us", 0.92, "deep", "Titan", "very deep and heavy"),
+    # --- more single voices
+    "george": ("bm_george", "en-gb", 0.97, "", "George", "warm British gentleman"),
+    "daniel": ("bm_daniel", "en-gb", 0.98, "", "Daniel", "calm British narrator"),
+    "alice": ("bf_alice", "en-gb", 0.98, "", "Alice", "soft British voice"),
+    "isabella": ("bf_isabella", "en-gb", 0.98, "", "Isabella", "elegant British voice"),
+    "lily": ("bf_lily", "en-gb", 1.0, "", "Lily", "gentle and young"),
+    "liam": ("am_liam", "en-us", 1.0, "", "Liam", "relaxed American"),
+    "santa": ("am_santa", "en-us", 0.95, "", "Santa", "jolly and deep"),
+    "alloy": ("af_alloy", "en-us", 1.0, "", "Alloy", "clear and neutral"),
+    "jessica": ("af_jessica", "en-us", 1.0, "", "Jessica", "expressive and lively"),
+    "kore": ("af_kore", "en-us", 1.0, "", "Kore", "confident and crisp"),
+    "nicole": ("af_nicole", "en-us", 0.97, "", "Nicole", "soft, close-mic whisper-calm"),
+    "river": ("af_river", "en-us", 1.0, "", "River", "smooth and easy"),
+    # --- blended voices (two voices mixed into a new one)
+    "jarvispro": ("bm_george:0.5+bm_lewis:0.5", "en-gb", 0.97, "", "Jarvis Pro", "richer butler, a blend"),
+    "aria": ("af_heart:0.6+af_bella:0.4", "en-us", 1.0, "", "Aria", "warm and bright blend"),
+    "atlas": ("am_adam:0.6+am_michael:0.4", "en-us", 0.97, "", "Atlas", "steady, deep blend"),
+    "ember": ("af_nicole:0.5+af_sky:0.5", "en-us", 0.98, "", "Ember", "soft and airy blend"),
+    "velvet": ("bf_emma:0.5+af_heart:0.5", "en-gb", 0.98, "", "Velvet", "smooth, polished blend"),
+    "iris": ("af_kore:0.5+af_aoede:0.5", "en-us", 0.99, "", "Iris", "clear and calm blend"),
+    "ranger": ("am_liam:0.5+am_echo:0.5", "en-us", 1.0, "", "Ranger", "friendly, natural blend"),
+    "regent": ("bm_daniel:0.5+bm_fable:0.5", "en-gb", 0.96, "", "Regent", "storyteller blend"),
 }
 VOICE_STYLES = {k: v[:3] for k, v in VOICE_PACKS.items()}
 MODES = {
@@ -626,11 +648,37 @@ def first_sentences(text, count=2, limit=380):
 
 
 # ======================== subtitles on screen ========================
+deck_ref = {"hud": None}      # the Qt deck, once it is running
+
+
+sub_state = {"shown": False}
+orb_pub = {"ready": False, "vis": True, "size": 170, "x": 0, "y": 0,
+           "style": "logo", "qt": False}
+
+
 def show_subtitle(text, seconds=0):
+    sub_state["shown"] = True
+    hud = deck_ref["hud"]
+    if hud is not None and hud.sub_ready():     # smooth Qt subtitles
+        sub_state["tk"] = False
+        hud.send({"t": "sub", "text": text, "seconds": seconds})
+        return
+    sub_state["tk"] = True
     subtitle_queue.put(("show", text, seconds))
 
 
 def hide_subtitle(delay_ms=1500):
+    if not sub_state["shown"]:
+        return                  # nothing on screen: don't restart any timer
+    sub_state["shown"] = False
+    hud = deck_ref["hud"]
+    if sub_state.get("tk"):                    # line was shown by the old window
+        sub_state["tk"] = False
+        subtitle_queue.put(("hide", delay_ms, 0))
+        return
+    if hud is not None and hud.sub_ready():
+        hud.send({"t": "sub", "hide": delay_ms})
+        return
     subtitle_queue.put(("hide", delay_ms, 0))
 
 
@@ -3028,7 +3076,7 @@ class ControlPanel:
         if tts is not None:
             try:
                 have = set(tts.get_voices())
-                names = [n for n in names if VOICE_PACKS[n][0] in have]
+                names = [n for n in names if voice_available(VOICE_PACKS[n][0], have)]
             except Exception:
                 pass
         return names or ["jarvis"]
@@ -4028,6 +4076,7 @@ class ScreenFX:
         self.start = 0.0
         self.data = {}
         self.photos = []
+        self.last_alpha = -1.0
 
     def busy(self):
         return self.win is not None
@@ -4063,6 +4112,7 @@ class ScreenFX:
         self.photos = []
         self.pa, self.pb = theme_colors()
         self.logo = self.emblem(150)
+        self.last_alpha = -1.0
         self.tick()
 
     def stop(self):
@@ -4080,17 +4130,24 @@ class ScreenFX:
         if self.win is None:
             return
         try:
-            t = time.time() - self.start
+            began = time.time()
+            t = began - self.start
             total = SCREEN_FX_DURATION[self.name]
             if t >= total:
                 self.stop()
                 return
-            alpha = min(1.0, t / 0.5, (total - t) / 0.8) * 0.9
-            self.win.attributes("-alpha", max(0.0, alpha))
+            # only touch the window's transparency while it really fades
+            alpha = round(min(1.0, t / 0.5, (total - t) / 0.8) * 0.9 / 0.03) * 0.03
+            alpha = max(0.0, min(0.9, alpha))
+            if alpha != self.last_alpha:
+                self.last_alpha = alpha
+                self.win.attributes("-alpha", alpha)
             self.canvas.delete("all")
             getattr(self, SCREEN_FX_SCENE[self.name])(t, self.canvas,
                                                        self.w, self.h)
-            self.win.after(30, self.tick)
+            self.canvas.update_idletasks()
+            spent = int((time.time() - began) * 1000)
+            self.win.after(max(4, 33 - spent), self.tick)
         except Exception as error:
             print("Screen effect problem:", error)
             self.stop()
@@ -4531,7 +4588,7 @@ def remove_shortcut(kind):
 
 
 # ======================== older copies and old shortcuts ========================
-APP_VERSION = "16"
+APP_VERSION = "24"
 
 
 def _is_optimus_script(path, cwd=None):
@@ -4648,7 +4705,7 @@ def already_running():
         kernel = ctypes.windll.kernel32
         kernel.CreateMutexW.restype = ctypes.c_void_p
         _instance_handle = kernel.CreateMutexW(
-            None, False, "Local\\OptimusAssistantSingleton16")
+            None, False, "Local\\OptimusAssistantSingleton24")
         if kernel.GetLastError() == 183:        # ERROR_ALREADY_EXISTS
             return True
     except Exception:
@@ -4755,7 +4812,7 @@ def overlay_loop():
             return (max(0, min(sw - s, int(x))), max(0, min(sh - s, int(y))))
 
         def apply_geometry():
-            s = ui["size"] if ui["visible"] else 2
+            s = ui["size"] if (ui["visible"] and not ui.get("qt")) else 2
             orb.config(width=s, height=s)
             root.geometry("%dx%d+%d+%d" % (s, s, ui["x"], ui["y"]))
 
@@ -4820,6 +4877,27 @@ def overlay_loop():
 
         menu = tk.Menu(root, tearoff=0)
         panel = {"obj": None}
+
+        def play_intro(name=None):
+            pick = name or settings.get("screen_fx", "Random")
+            if pick == "Off":
+                return
+            if pick not in SCREEN_FX:
+                pick = random.choice(SCREEN_FX)
+            if orb_pub["ready"] and hud.sub_ready():
+                pa, pb = theme_colors()
+                hud.send({"t": "intro", "name": pick, "a": pa, "b": pb,
+                          "logo": current_logo_path()})
+            else:
+                screen_fx.play(pick)
+
+        def startup_intro(tries=0):
+            if orb_pub["ready"] and hud.sub_ready():
+                play_intro(None)
+            elif tries < 30 and not hud.use_fb:
+                root.after(400, startup_intro, tries + 1)
+            else:
+                screen_fx.play(None)
 
         def open_panel():
             """Open the control panel, or bring it to the front."""
@@ -4952,10 +5030,15 @@ def overlay_loop():
                     set_style("logo")
                 elif cmd[0] == "size_to":
                     resize(cmd[1])
+                elif cmd[0] == "pos":
+                    ui["x"], ui["y"] = clamp_pos(cmd[1], cmd[2])
+                    ui["snap"] = None
+                    save_pos()
+                    apply_geometry()
                 elif cmd[0] == "panel":
                     open_panel()
                 elif cmd[0] == "assemble":
-                    screen_fx.play(cmd[1])
+                    play_intro(cmd[1])
                 elif cmd[0] == "hud":
                     action = cmd[1]
                     if action == "open":
@@ -5065,6 +5148,7 @@ def overlay_loop():
                                 width=2)
 
         def animate():
+            began = time.time()
             try:
                 now = time.time()
                 dt = min(0.1, now - ui["last"])
@@ -5085,13 +5169,20 @@ def overlay_loop():
                     root.geometry("+%d+%d" % (ui["x"], ui["y"]))
                     if ui["snap"] is None:
                         save_pos()
-                if ui["visible"]:
+                qt = bool(orb_pub["ready"] and hud.sub_ready())
+                if qt != bool(ui.get("qt")):
+                    ui["qt"] = qt
+                    orb.delete("all")
+                    apply_geometry()
+                orb_pub.update(vis=ui["visible"], size=ui["size"], x=ui["x"],
+                               y=ui["y"], style=ui["style"])
+                if ui["visible"] and not qt and not screen_fx.busy():
                     draw_frame(now, dt)
             except Exception as error:
                 if not ui["error_shown"]:
                     ui["error_shown"] = True
                     print("Orb problem:", error)
-            root.after(33, animate)
+            root.after(max(4, 33 - int((time.time() - began) * 1000)), animate)
 
         def poll():
             try:
@@ -5110,11 +5201,14 @@ def overlay_loop():
                             type_out(0, per_tick)
                         else:
                             set_text(value)
-                    else:
+                    elif not st["hide"]:
                         cancel("type")
-                        cancel("hide")
                         set_text(st["full"])
-                        st["hide"] = root.after(value, sub.withdraw)
+
+                        def _gone():
+                            st["hide"] = None
+                            sub.withdraw()
+                        st["hide"] = root.after(value, _gone)
             except queue.Empty:
                 pass
             root.after(60, poll)
@@ -5140,7 +5234,7 @@ def overlay_loop():
                 now = time.time()
                 dt = min(0.06, now - fly["last"])
                 fly["last"] = now
-                if cursor_fx is not None:
+                if cursor_fx is not None and not screen_fx.busy():
                     cursor_fx.update(now, dt)
             except Exception as error:
                 if not fly["error"]:
@@ -5157,9 +5251,12 @@ def overlay_loop():
         except Exception:
             pass
         if settings.get("startup_fx"):
-            root.after(2500, lambda: screen_fx.play(None))
+            root.after(1200, startup_intro)
         if "--panel" in sys.argv or settings.get("open_panel_on_start"):
-            root.after(1200, open_panel)
+            if hud.use_fb:
+                root.after(1200, open_panel)       # no new interface: old panel
+            elif not settings.get("hud_on_start", True):
+                root.after(1200, lambda: hud.open(reason="start"))
         root.mainloop()
     except Exception as error:
         print("Subtitles unavailable:", error)
@@ -5217,6 +5314,7 @@ def stop_speaking():
     speak_gen["n"] += 1
     stop_epoch["n"] += 1   # also tells any answer still being written to stop
     try:
+        player.stop()
         sd.stop()
     except Exception:
         pass
@@ -5234,6 +5332,7 @@ def wait_speech():
     """Wait until everything queued has been spoken."""
     speech_queue.join()
     audio_queue.join()
+    player.wait_idle()
     time.sleep(0.45)   # let the speaker's echo die before the mic opens
 
 
@@ -5275,7 +5374,7 @@ def say_stream(sentences):
 
 def speech_busy():
     return (working["on"] or speech_queue.unfinished_tasks > 0
-            or audio_queue.unfinished_tasks > 0)
+            or audio_queue.unfinished_tasks > 0 or player.busy())
 
 
 def interrupt_watcher():
@@ -5295,9 +5394,9 @@ def current_style():
         style = "jarvis"
     try:     # a voice your voice file doesn't have would sound random
         have = set(tts.get_voices()) if tts is not None else None
-        if have and VOICE_STYLES[style][0] not in have:
+        if have and not voice_available(VOICE_STYLES[style][0], have):
             for name, spec in VOICE_STYLES.items():
-                if spec[0] in have:
+                if voice_available(spec[0], have):
                     return name
     except Exception:
         pass
@@ -5346,11 +5445,147 @@ def apply_voice_effects(samples, rate, style):
     return (out / peak * 0.92).astype(np.float32)
 
 
+_blend_cache = {}
+
+
+def voice_parts(spec):
+    """'bm_george:0.5+bm_lewis:0.5' -> [('bm_george', 0.5), ('bm_lewis', 0.5)]"""
+    parts = []
+    for piece in str(spec).split("+"):
+        name, _, weight = piece.partition(":")
+        try:
+            w = float(weight) if weight else 1.0
+        except ValueError:
+            w = 1.0
+        parts.append((name.strip(), w))
+    return parts
+
+
+def voice_available(spec, have):
+    return all(name in have for name, _ in voice_parts(spec))
+
+
+def resolve_voice(spec):
+    """A plain voice name, or a blend of voices mixed into one new voice."""
+    if "+" not in str(spec):
+        return spec
+    if spec in _blend_cache:
+        return _blend_cache[spec]
+    parts = voice_parts(spec)
+    try:
+        total = sum(w for _, w in parts) or 1.0
+        mix = None
+        for name, w in parts:
+            style = np.asarray(tts.get_voice_style(name),
+                               dtype=np.float32) * (w / total)
+            mix = style if mix is None else mix + style
+        _blend_cache[spec] = mix
+        return mix
+    except Exception as error:
+        print("Voice blend failed (%s), using %s" % (error, parts[0][0]))
+        return parts[0][0]
+
+
+def voice_chunks(text, limit=200):
+    """Cut text into natural spoken pieces: one sentence each, long ones at
+    a comma. Short pieces mean the first words arrive sooner, and the model
+    never has to rush or truncate a very long sentence."""
+    out = []
+    for sentence in re.split(r"(?<=[.!?])\s+", text.strip()):
+        sentence = sentence.strip()
+        while len(sentence) > limit:
+            cut = max(sentence.rfind(", ", 0, limit),
+                      sentence.rfind("; ", 0, limit),
+                      sentence.rfind(": ", 0, limit))
+            if cut < 60:
+                cut = sentence.rfind(" ", 0, limit)
+            if cut < 30:
+                cut = limit
+            out.append(sentence[:cut + 1].strip())
+            sentence = sentence[cut + 1:].strip()
+        if sentence:
+            out.append(sentence)
+    return out or [text]
+
+
+def tidy_clip(samples, rate):
+    """Trim the silence the model puts at both ends and soften the edges,
+    so consecutive sentences join without clicks or dead air."""
+    x = np.array(samples, dtype=np.float32).reshape(-1)
+    if len(x) < int(rate * 0.05):
+        return x
+    loud = np.flatnonzero(np.abs(x) > 0.010)
+    if len(loud):
+        start = max(0, int(loud[0]) - int(rate * 0.03))
+        end = min(len(x), int(loud[-1]) + int(rate * 0.06))
+        x = x[start:end].copy()
+    fade = min(len(x) // 2, int(rate * 0.008))
+    if fade > 1:
+        ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+        x[:fade] *= ramp
+        x[-fade:] *= ramp[::-1]
+    peak = float(np.max(np.abs(x))) or 1.0
+    if peak < 0.55:          # keep every voice at a similar loudness
+        x = x * min(1.8, 0.7 / peak)
+    return x
+
+
+def pause_after(chunk):
+    end = chunk.rstrip()[-1:]
+    if end in ".!":
+        return 0.17
+    if end == "?":
+        return 0.21
+    if end in ",;:":
+        return 0.09
+    return 0.14
+
+
+def synth_chunk(chunk, voice, speed, lang):
+    try:
+        return tts.create(chunk, voice=resolve_voice(voice), speed=speed,
+                          lang=lang), False
+    except Exception as error:
+        print("Voice %s failed (%s), trying a backup voice" % (voice, error))
+        return tts.create(chunk, voice=VOICE, speed=VOICE_SPEED,
+                          lang="en-gb"), True
+
+
+def load_kokoro():
+    """Load the voice model, leaving CPU room for the audio and the dashboard."""
+    from kokoro_onnx import Kokoro
+    try:
+        import onnxruntime as ort
+        opts = ort.SessionOptions()
+        threads = int(settings.get("voice_threads", 0)) or max(
+            2, min(4, (os.cpu_count() or 4) // 3))
+        opts.intra_op_num_threads = threads
+        opts.inter_op_num_threads = 1
+        opts.graph_optimization_level = (
+            ort.GraphOptimizationLevel.ORT_ENABLE_ALL)
+        try:       # idle worker threads must not spin and eat the CPU
+            opts.add_session_config_entry(
+                "session.intra_op.allow_spinning", "0")
+        except Exception:
+            pass
+        session = ort.InferenceSession(
+            MODEL_PATH, sess_options=opts, providers=["CPUExecutionProvider"])
+        if hasattr(Kokoro, "from_session"):
+            return Kokoro.from_session(session, VOICES_PATH)
+    except Exception as error:
+        print("Voice tuning skipped:", error)
+    return Kokoro(MODEL_PATH, VOICES_PATH)
+
+
 def synth_worker():
     if tts is not None:
         try:
             tts.create("Ready.", voice=VOICE, speed=VOICE_SPEED,
                        lang="en-gb")
+            style = current_style()
+            v, lang, spd = VOICE_STYLES[style]
+            tts.create("Systems online.", voice=resolve_voice(v), speed=spd,
+                       lang=lang)
         except Exception:
             pass
     while True:
@@ -5358,35 +5593,27 @@ def synth_worker():
         try:
             if gen != speak_gen["n"]:
                 continue
-            if tts is not None:
-                style = current_style()
-                voice, lang, speed = VOICE_STYLES[style]
-                effect = VOICE_PACKS[style][3]
-                speed = speed * float(settings.get("voice_speed", 1.0))
-                spoken = speakable(text) or text
-                try:
-                    samples, rate = tts.create(spoken, voice=voice,
-                                               speed=speed, lang=lang)
-                except Exception as error:
-                    print("Voice %s failed (%s), trying a backup voice"
-                          % (voice, error))
-                    if style == "friendly":
-                        backup = ("af_sarah", "en-us")
-                    else:
-                        backup = (VOICE, "en-gb")
-                    samples, rate = tts.create(spoken, voice=backup[0],
-                                               speed=VOICE_SPEED,
-                                               lang=backup[1])
-                    effect = ""
-                samples = apply_voice_effects(samples, rate, effect)
-                # A short breath between sentences, so it doesn't sound like
-                # clips glued together.
+            if tts is None:
+                audio_queue.put((gen, text, None, 0))
+                continue
+            style = current_style()
+            voice, lang, speed = VOICE_STYLES[style]
+            effect = VOICE_PACKS[style][3]
+            speed = speed * float(settings.get("voice_speed", 1.0))
+            spoken = speakable(text) or text
+            for chunk in voice_chunks(spoken):
+                if gen != speak_gen["n"]:
+                    break
+                (samples, rate), backup = synth_chunk(chunk, voice, speed,
+                                                      lang)
+                samples = tidy_clip(samples, rate)
+                samples = apply_voice_effects(samples, rate,
+                                              "" if backup else effect)
                 samples = np.concatenate([
                     np.asarray(samples, dtype=np.float32),
-                    np.zeros(int(rate * 0.15), dtype=np.float32)])
-                audio_queue.put((gen, text, samples, rate))
-            else:
-                audio_queue.put((gen, text, None, 0))
+                    np.zeros(int(rate * pause_after(chunk)),
+                             dtype=np.float32)])
+                audio_queue.put((gen, chunk, samples, rate))
         except Exception as error:
             print("Voice error:", error)
             audio_queue.put((gen, text, None, 0))
@@ -5422,78 +5649,263 @@ def stop_barge_monitor(holder):
             pass
 
 
+class SpeechPlayer:
+    """Steady speech output.
+
+    One audio stream stays open and a small helper thread keeps its buffer
+    topped up (about a third of a second ahead). The sound card reads that
+    buffer by itself, so a busy moment in Python or on the CPU cannot make the
+    voice crackle or flicker, which is what happens when Python has to hand
+    over every tiny piece of audio on time. Clips are joined end to end, so
+    there is no gap or click between sentences."""
+
+    BLOCK = 1200
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.clips = []
+        self.stream = None
+        self.thread = None
+        self.rate = 0
+        self.api = ""
+        self.latency = 0.35
+        self.flush = False
+        self.levels = []
+        self.idle = threading.Event()
+        self.idle.set()
+        self.idle_since = time.time()
+
+    @property
+    def level(self):
+        now = time.time()
+        with self.lock:
+            while len(self.levels) > 1 and self.levels[1][0] <= now:
+                self.levels.pop(0)
+            return self.levels[0][1] if self.levels else 0.0
+
+    @staticmethod
+    def wasapi():
+        """Windows' modern audio path: steadier than the old default."""
+        if os.name != "nt" or settings.get("voice_api", "auto") == "default":
+            return None
+        try:
+            for host in sd.query_hostapis():
+                if "WASAPI" in host["name"] and host["default_output_device"] >= 0:
+                    return {"device": host["default_output_device"],
+                            "extra_settings": sd.WasapiSettings(
+                                auto_convert=True)}
+        except Exception:
+            pass
+        return None
+
+    def healthy(self, rate):
+        try:
+            return (self.stream is not None and self.stream.active
+                    and self.thread is not None and self.thread.is_alive()
+                    and self.rate == rate)
+        except Exception:
+            return False
+
+    def open(self, rate):
+        if self.healthy(rate):
+            return
+        self.close()
+        latency = min(1.5, max(0.1, float(settings.get("voice_buffer", 0.35))))
+        tries = []
+        extra = self.wasapi()
+        if extra:
+            tries.append(("WASAPI", extra))
+        tries.append(("default", {}))
+        stream, last, used = None, None, ""
+        for name, kwargs in tries:
+            try:
+                stream = sd.OutputStream(
+                    samplerate=rate, channels=1, dtype="float32",
+                    latency=latency, blocksize=self.BLOCK, **kwargs)
+                stream.start()
+                used = name
+                break
+            except Exception as error:
+                last, stream = error, None
+        if stream is None:
+            raise last
+        self.stream, self.rate, self.api = stream, rate, used
+        try:
+            self.latency = max(0.05, float(stream.latency))
+        except Exception:
+            self.latency = latency
+        self.flush = False
+        self.thread = threading.Thread(target=self.pump, args=(stream,),
+                                       daemon=True)
+        self.thread.start()
+        print("Audio output: %s, %d Hz, buffer %.2f s" % (
+            used, rate, self.latency))
+
+    def close(self):
+        stream, self.stream = self.stream, None
+        if stream is not None:
+            try:
+                stream.abort()
+                stream.close()
+            except Exception:
+                pass
+
+    def pump(self, stream):
+        n = self.BLOCK
+        while self.stream is stream:
+            if self.flush:        # speech was cut off: drop what is buffered
+                self.flush = False
+                try:
+                    stream.abort()
+                    stream.start()
+                except Exception:
+                    break
+            buf = np.zeros(n, dtype=np.float32)
+            filled = 0
+            with self.lock:
+                while filled < n and self.clips:
+                    clip = self.clips[0]
+                    data, pos = clip[0], clip[1]
+                    k = min(n - filled, len(data) - pos)
+                    buf[filled:filled + k] = data[pos:pos + k]
+                    clip[1] = pos + k
+                    filled += k
+                    if clip[1] >= len(data):
+                        self.clips.pop(0)
+                empty = not self.clips
+                loud = (float(np.sqrt(np.mean(buf[:filled] ** 2)))
+                        if filled else 0.0)
+                self.levels.append((time.time() + self.latency, loud))
+                if len(self.levels) > 400:
+                    del self.levels[:200]
+            if empty and not self.idle.is_set():
+                last_spoken_at["t"] = time.time()
+                self.idle_since = time.time()
+                self.idle.set()
+            try:
+                stream.write(buf.reshape(-1, 1))
+            except Exception:
+                break
+        if self.stream is stream:      # the stream died (device change?)
+            self.stream = None
+            self.idle.set()
+
+    def add(self, samples, rate):
+        if self.rate and rate != self.rate:
+            self.idle.wait(20)
+        self.open(rate)
+        data = np.ascontiguousarray(samples, dtype=np.float32).reshape(-1)
+        with self.lock:
+            self.clips.append([data, 0])
+            self.idle.clear()
+
+    def remaining(self):
+        with self.lock:
+            left = sum(len(c[0]) - c[1] for c in self.clips)
+        return left / float(self.rate or 24000)
+
+    def busy(self):
+        return not self.idle.is_set()
+
+    def wait_idle(self, timeout=90):
+        self.idle.wait(timeout)
+
+    def stop(self):
+        with self.lock:
+            self.clips.clear()
+            self.levels = []
+        self.flush = True
+        self.idle.set()
+
+    def maybe_close(self):
+        if (self.stream is not None and self.idle.is_set()
+                and time.time() - self.idle_since > 25):
+            self.close()
+
+
+player = SpeechPlayer()
+
+
 def play_worker():
     try:
         import comtypes
         comtypes.CoInitialize()
     except Exception:
         pass
+    monitor = None
+    run_started = 0.0
+    loud_count = 0
+    key_count = 0
     while True:
-        gen, text, samples, rate = audio_queue.get()
+        try:
+            gen, text, samples, rate = audio_queue.get(timeout=0.25)
+        except queue.Empty:
+            orb_state["level"] = player.level
+            if not player.busy():
+                if monitor is not None:
+                    stop_barge_monitor(monitor)
+                    monitor = None
+                hide_subtitle()
+                player.maybe_close()
+            continue
         try:
             if gen != speak_gen["n"]:
                 continue
             set_orb("speaking")
-            if samples is not None:
-                show_subtitle(text, len(samples) / rate * 0.85)
-                try:
-                    sd.play(samples, rate, latency="high")   # steadier
-                except TypeError:
-                    sd.play(samples, rate)
-                started = time.time()
-                end = started + len(samples) / rate + 0.2
-                monitor = start_barge_monitor()
-                loud_count = 0
-                key_count = 0
-                interrupted = False
-                while time.time() < end:
-                    idx = int((time.time() - started) * rate)
-                    chunk = samples[idx:idx + 1200]
-                    orb_state["level"] = (
-                        float(np.sqrt(np.mean(chunk ** 2)))
-                        if len(chunk) else 0.0)
-                    if gen != speak_gen["n"]:
-                        interrupted = True
-                        break
-                    key_count = key_count + 1 if ptt_pressed() else 0
-                    if key_count >= 3:
-                        print("Speech stopped: the talk key was pressed.")
-                        stop_speaking()
-                        interrupted = True
-                        break
-                    if (monitor is not None and monitor["level"]
-                            > max(THRESHOLD * 2.0, 0.05)):
-                        loud_count += 1
-                        if loud_count >= 8:
-                            print("Speech stopped: headphone mode heard a "
-                                  "voice.")
-                            if time.time() - started < 3.0:
-                                # cut off almost at once: the mic is hearing
-                                # Optimus through the speakers, so switch the
-                                # mode off instead of silencing every answer
-                                save_setting("headphones", False)
-                                print("Headphone mode turned off (it only "
-                                      "works with headphones).")
-                            stop_speaking()
-                            interrupted = True
-                            break
-                    else:
-                        loud_count = 0
-                    time.sleep(0.04)
-                stop_barge_monitor(monitor)
-                if interrupted:
-                    sd.stop()
-                else:
-                    sd.wait()
-            else:
+            if samples is None:
+                player.wait_idle()
                 show_subtitle(text)
                 engine = pyttsx3.init()
                 engine.setProperty("rate", 150)
                 engine.say(text)
                 engine.runAndWait()
                 engine.stop()
-            hide_subtitle()
-            last_spoken_at["t"] = time.time()
+                hide_subtitle()
+                last_spoken_at["t"] = time.time()
+                continue
+            try:
+                player.add(samples, rate)
+            except Exception as error:
+                print("Audio stream problem (%s), using the basic player"
+                      % error)
+                sd.play(samples, rate)
+                sd.wait()
+                continue
+            show_subtitle(text, len(samples) / rate * 0.85)
+            if monitor is None:
+                monitor = start_barge_monitor()
+                run_started = time.time()
+                loud_count = 0
+            key_count = 0
+            while True:
+                if gen != speak_gen["n"]:
+                    break
+                left = player.remaining()
+                # hand over to the next sentence a moment before this one
+                # ends, so the queue never runs dry
+                if left <= 0.12:
+                    break
+                orb_state["level"] = player.level
+                key_count = key_count + 1 if ptt_pressed() else 0
+                if key_count >= 3:
+                    print("Speech stopped: the talk key was pressed.")
+                    stop_speaking()
+                    break
+                if (monitor is not None and monitor["level"]
+                        > max(THRESHOLD * 2.0, 0.05)):
+                    loud_count += 1
+                    if loud_count >= 8:
+                        print("Speech stopped: headphone mode heard a "
+                              "voice.")
+                        if time.time() - run_started < 3.0:
+                            save_setting("headphones", False)
+                            print("Headphone mode turned off (it only "
+                                  "works with headphones).")
+                        stop_speaking()
+                        break
+                else:
+                    loud_count = 0
+                time.sleep(0.03)
         except Exception as error:
             print("Playback error:", error)
         finally:
@@ -6936,6 +7348,19 @@ def load_speaker():
         speaker["extractor"] = sherpa_onnx.SpeakerEmbeddingExtractor(config)
         if os.path.exists(VOICEPRINT_FILE):
             speaker["print"] = np.load(VOICEPRINT_FILE)
+            try:      # a print made with a different model can't be compared
+                size = int(getattr(speaker["extractor"], "dim", 0)) or len(
+                    embed(np.random.randn(SAMPLE_RATE * 2).astype(
+                        np.float32) * 0.05))
+                if speaker["print"].reshape(-1).shape[0] != size:
+                    print("Your saved voiceprint (%d numbers) was made with a "
+                          "different voice-lock model (%d). It cannot be "
+                          "used, so the voice lock is waiting for you to say: "
+                          "learn my voice." % (
+                              speaker["print"].reshape(-1).shape[0], size))
+                    speaker["print"] = None
+            except Exception as error:
+                print("Could not check the voiceprint:", error)
         print("Voice lock ready" + (
             "" if speaker["print"] is not None
             else " (not trained yet - say: learn my voice)"))
@@ -12287,6 +12712,13 @@ class DeckHud:
                 threading.Thread(target=self.snap_loop, daemon=True).start()
                 threading.Thread(target=self.event_loop, daemon=True).start()
                 threading.Thread(target=self.watch_loop, daemon=True).start()
+                threading.Thread(target=self.orb_loop, daemon=True).start()
+                deck_ref["hud"] = self
+                # starts hidden (subtitles live there) but only after the
+                # intro animation and the model loading have calmed down
+                t = threading.Timer(0.2, self.launch)
+                t.daemon = True
+                t.start()
             except Exception:
                 log_problem("the deck server")
                 self.use_fb = True
@@ -12327,6 +12759,9 @@ class DeckHud:
             self.open()
 
     # ---- process handling
+    def sub_ready(self):
+        return (not self.use_fb) and self.alive()
+
     def alive(self):
         return (self.proc is not None and self.proc.poll() is None
                 and self.conn is not None)
@@ -12370,6 +12805,8 @@ class DeckHud:
                         continue
                     if was:
                         self.open()
+                    else:
+                        self.launch()
 
     def accept_loop(self):
         while True:
@@ -12414,6 +12851,8 @@ class DeckHud:
         return {"t": "hello", "version": APP_VERSION, "user": USER_NAME,
                 "voices": list(VOICE_STYLES), "modes": list(MODES),
                 "orb_styles": list(ORB_STYLES),
+                "logos": [[label, rel] for label, rel in list_logos()],
+                "logo": settings.get("logo_file") or ORB_IMAGE,
                 "settings": {
                     "headphones": bool(settings.get("headphones", HEADPHONES_MODE)),
                     "voice_lock": bool(lock_enabled()),
@@ -12449,6 +12888,7 @@ class DeckHud:
             self.visible = bool(m.get("v"))
             if self.visible and vitals is not None:
                 vitals.touch()
+                self.send(self.hello())     # fresh settings and emblem list
             if not self.visible:
                 self.last_close = time.time()
         elif t == "set":
@@ -12459,10 +12899,16 @@ class DeckHud:
                 orb_cmds.put(("style", v))
             elif k == "orb_size":
                 orb_cmds.put(("size_to", int(v)))
+        elif t == "orbready":
+            orb_pub["ready"] = True
         elif t == "orb":
             cmd = m.get("cmd") or []
             if cmd and cmd[0] == "visible":
                 orb_cmds.put(("visible", bool(cmd[1])))
+            elif cmd and cmd[0] == "pos":
+                orb_cmds.put(("pos", int(cmd[1]), int(cmd[2])))
+            elif cmd and cmd[0] == "size":
+                orb_cmds.put(("size", int(cmd[1])))
         elif t == "typed":
             text = str(m.get("text", "")).strip()
             if text:
@@ -12485,6 +12931,13 @@ class DeckHud:
                 ctypes.windll.user32.LockWorkStation()
             elif a == "panel":
                 orb_cmds.put(("panel",))
+            elif a == "logo":
+                rel = m.get("rel")
+                if rel in [r for _, r in list_logos()]:
+                    save_setting("logo_file", rel)
+                    orb_cmds.put(("logo",))
+                    threading.Thread(target=refresh_tray_icon,
+                                     daemon=True).start()
 
     # ---- live data
     def snapshot(self):
@@ -12529,6 +12982,25 @@ class DeckHud:
                     self.send(self.snapshot())
                 except Exception:
                     log_problem("a deck snapshot")
+
+    def orb_loop(self):
+        """Feeds the Qt orb: mode, voice level, position, colour."""
+        while True:
+            time.sleep(0.033)
+            if not (orb_pub["ready"] and self.sub_ready()):
+                continue
+            try:
+                mode = orb_state["mode"]
+                self.send({"t": "o", "m": mode,
+                           "l": round(float(orb_state.get("level", 0.0)), 3),
+                           "c": ORB_COLORS.get(mode, ORB_COLORS["idle"]),
+                           "v": orb_pub["vis"], "s": orb_pub["size"],
+                           "x": orb_pub["x"], "y": orb_pub["y"],
+                           "st": orb_pub["style"],
+                           "lg": settings.get("logo_file") or ORB_IMAGE,
+                           "a": float(settings.get("orb_opacity", 1.0))})
+            except Exception:
+                pass
 
     def event_loop(self):
         q = queue.Queue()
@@ -12711,6 +13183,53 @@ if __name__ == "__main__":
         except Exception as error:
             print("Couldn't import the logo sheet:", error)
         sys.exit(0)
+    if "--voice-test" in sys.argv:
+        import wave
+        load_settings()
+        print("Loading the voice...")
+        tts = load_kokoro()
+        style = current_style()
+        voice, vlang, vspeed = VOICE_STYLES[style]
+        vspeed *= float(settings.get("voice_speed", 1.0))
+        lines = ["Good evening. All systems are running smoothly.",
+                 "The weather outside is clear, and the temperature is a "
+                 "comfortable twenty six degrees.",
+                 "Let me know if there is anything else you need."]
+        pieces, rate_ = [], 24000
+        total_time = total_audio = 0.0
+        for line in lines:
+            started = time.time()
+            samples_, rate_ = tts.create(line, voice=resolve_voice(voice),
+                                         speed=vspeed, lang=vlang)
+            took = time.time() - started
+            samples_ = tidy_clip(samples_, rate_)
+            total_time += took
+            total_audio += len(samples_) / float(rate_)
+            pieces.append(samples_)
+            pieces.append(np.zeros(int(rate_ * 0.2), dtype=np.float32))
+        everything = np.concatenate(pieces)
+        path = os.path.join(BASE_DIR, "voice_test.wav")
+        with wave.open(path, "wb") as f:
+            f.setnchannels(1)
+            f.setsampwidth(2)
+            f.setframerate(rate_)
+            f.writeframes((np.clip(everything, -1, 1) * 32767).astype(
+                "<i2").tobytes())
+        print("Voice: %s" % VOICE_PACKS[style][4])
+        print("Making the voice took %.1f s for %.1f s of speech "
+              "(%.2f x; below 1.0 is fast enough)." % (
+                  total_time, total_audio, total_time / max(total_audio, 0.1)))
+        print("Saved the clean sound to:", path)
+        print("Now playing it through the live speaker path...")
+        player.add(everything, rate_)
+        player.wait_idle()
+        time.sleep(0.8)
+        print("Done. Audio output used:", player.api)
+        print("If voice_test.wav sounds clean in Windows Media Player but the "
+              "live playback flickered, the problem is the audio device "
+              "(see the tips). If voice_test.wav itself flickers, tell me the "
+              "'x' number above.")
+        sys.exit(0)
     threading.excepthook = lambda a: log_problem(
         "background task " + str(getattr(a.thread, "name", "")),
         (a.exc_type, a.exc_value, a.exc_traceback))
@@ -12734,10 +13253,18 @@ if __name__ == "__main__":
     start_vitals(on_unlock=lambda: orb_cmds.put(("hud", "unlock", None)))
     start_tray()
 
+    try:       # the voice is time-critical: keep Optimus ahead of background apps
+        import psutil
+        psutil.Process().nice(psutil.ABOVE_NORMAL_PRIORITY_CLASS)
+    except Exception:
+        pass
+    try:       # 1 ms timer ticks: steadier audio hand-over
+        ctypes.windll.winmm.timeBeginPeriod(1)
+    except Exception:
+        pass
     print("Loading the voice...")
     try:
-        from kokoro_onnx import Kokoro
-        tts = Kokoro(MODEL_PATH, VOICES_PATH)
+        tts = load_kokoro()
     except Exception as error:
         print("Natural voice unavailable, using the basic voice:", error)
     threading.Thread(target=synth_worker, daemon=True).start()

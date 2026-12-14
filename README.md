@@ -102,7 +102,7 @@ The assistant is `optimus.py`. The interface is a separate Qt program, `optimus_
 <summary><b>Voice and brain</b></summary>
 
 - Wake word ("Optimus") or a hold-to-talk key; stop it mid-sentence by tapping the talk key
-- Local speech recognition (faster-whisper), natural voices (Kokoro, 16 voice packs)
+- Local speech recognition (faster-whisper), natural voices (Kokoro, 36 voice packs plus blends, gapless streaming playback)
 - Optional **voice lock**: only your voice is accepted (sherpa-onnx speaker model)
 - Local AI through Ollama, or the online brain with Claude (add an API key file)
 - Skills: time, weather, timers and alarms, to-do list, notes, screenshots + "what's on my screen?" (OCR), battery and system status, opening apps and files, media and volume control, web search and news
@@ -119,10 +119,12 @@ The assistant is `optimus.py`. The interface is a separate Qt program, `optimus_
 <details>
 <summary><b>Floating orb, emblems and effects</b></summary>
 
-- Always-on-top logo orb you can drag and resize; reacts to idle, listening, thinking, speaking and muted
+- Always-on-top logo orb (smooth 60 fps, drawn by the Qt interface) you can drag and resize; reacts to idle, listening, thinking, speaking and muted
 - Voice waves, orbit sparks, particles, ripples; 14 colour themes, a drifting Spectrum theme and Custom colours
 - Use your own PNG/JPG emblem, or import a whole sheet of logos and it cuts them apart automatically
-- Five cinematic full-screen "Assemble" scenes in your orb colours
+- Cinematic full-screen start-up / "Assemble" scenes in your orb colours (smooth, anti-aliased)
+- Customisable subtitles: font, size, colour, outline/glow/box effects, position and animation (Settings page)
+- Emblems page to pick the orb and tray logo
 - Optional pointer and trail effects
 </details>
 

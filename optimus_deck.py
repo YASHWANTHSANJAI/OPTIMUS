@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 """
-OPTIMUS DECK  -  the Qt interface of Optimus (v16)
+OPTIMUS DECK  -  the Qt interface of Optimus (v20)
 
 One window that is the face of the whole app: a live dashboard (radar,
 pie charts, segmented gauges, graphs), a console, voice and orb controls,
@@ -43,12 +43,12 @@ from PySide6.QtGui import (QPainter, QColor, QPen, QBrush, QFont, QFontDatabase,
                            QPixmap, QImage, QPainterPath, QLinearGradient,
                            QRadialGradient, QConicalGradient, QPolygonF,
                            QTransform, QCursor, QFontMetricsF, QShortcut,
-                           QKeySequence, QGuiApplication)
+                           QKeySequence, QGuiApplication, QIcon)
 from PySide6.QtWidgets import (QApplication, QWidget, QMainWindow, QStackedWidget,
                                QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton,
                                QLabel, QLineEdit, QTextBrowser, QScrollArea,
                                QComboBox, QFontComboBox, QSlider, QCheckBox,
-                               QColorDialog, QFileDialog, QFrame, QSizePolicy)
+                               QColorDialog, QFileDialog, QFrame, QSizePolicy, QToolButton, QMenu)
 from PySide6.QtNetwork import QTcpSocket
 
 DW, DH = 1920.0, 1040.0          # the design space the dashboard is drawn in
@@ -99,6 +99,11 @@ DEFAULT_STYLE = {
     "fps": 60, "showfps": False, "left": True, "right": True, "bottom": True,
     "rulers": True, "window": "Maximized", "renderer": "CPU",
     "segments": 40, "bright": 1.0,
+    # subtitles
+    "sub_on": True, "sub_font": "Rajdhani", "sub_size": 32, "sub_bold": True,
+    "sub_color": "#ffffff", "sub_effect": "Outline", "sub_edge": "#06121f",
+    "sub_bg": "#000000", "sub_bgalpha": 0.55, "sub_pos": "Bottom",
+    "sub_offset": 70, "sub_width": 70, "sub_anim": "Typewriter", "sub_hold": 1500,
 }
 
 
@@ -136,7 +141,9 @@ class Style:
         return self.d[k]
 
     def reset(self):
+        keep = {k: v for k, v in self.d.items() if k.startswith("sub_")}
         self.d = dict(DEFAULT_STYLE)
+        self.d.update(keep)
 
 
 def qc(color, alpha=1.0):
@@ -1741,6 +1748,414 @@ class DashView(QWidget):
         return [(a, str(b)) for a, b in rows]
 
 
+# ================================================================ subtitles
+SUB_EFFECTS = ["Outline", "Shadow", "Glow", "Box", "Plain"]
+SUB_POS = ["Bottom", "Top", "Centre"]
+SUB_ANIM = ["Typewriter", "Word by word", "Fade", "Instant"]
+SUB_COLORS = {"White": "#ffffff", "Cyan": "#8fefff", "Ice blue": "#9db8dd",
+              "Gold": "#ffd36a", "Amber": "#ffb347", "Green": "#7dffb0",
+              "Pink": "#ff8fc8", "Red": "#ff6b6b", "Violet": "#c6b0ff"}
+
+
+class SubtitleOverlay(QWidget):
+    """Subtitles drawn by Qt: anti-aliased, faded, timed to the speech, and
+    always on top without ever taking the mouse or keyboard focus."""
+
+    def __init__(self, style):
+        flags = (Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint |
+                 Qt.WindowTransparentForInput | Qt.NoDropShadowWindowHint)
+        super().__init__(None, flags)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.st = style
+        self.text = ""
+        self.lines = []
+        self.line_w = []
+        self.font_ = QFont()
+        self.lh = 40.0
+        self.pad = 22.0
+        self.clock = QElapsedTimer()
+        self.clock.start()
+        self.t0 = 0.0
+        self.seconds = 0.0
+        self.opacity = 0.0
+        self.target = 0.0
+        self.hide_at = None
+        self.last = 0.0
+        self.timer = QTimer(self)
+        self.timer.setTimerType(Qt.PreciseTimer)
+        self.timer.setInterval(16)
+        self.timer.timeout.connect(self.tick)
+
+    def now(self):
+        return self.clock.elapsed() / 1000.0
+
+    # ---------------------------------------------------------- control
+    def show_text(self, text, seconds=0.0):
+        text = " ".join(str(text or "").split())
+        if not self.st["sub_on"] or not text:
+            return
+        self.text = text
+        self.t0 = self.now()
+        self.seconds = max(0.0, float(seconds or 0.0))
+        self.hide_at = None
+        self.target = 1.0
+        self.layout_text()
+        self.place()
+        if not self.isVisible():
+            self.opacity = 0.0
+            self.show()
+        self.last = self.now()
+        self.timer.start()
+        self.update()
+
+    def hide_text(self, delay_ms=1500):
+        if self.isVisible():
+            when = self.now() + max(0, delay_ms) / 1000.0
+            if self.hide_at is None or when < self.hide_at:
+                self.hide_at = when          # never push a pending hide later
+            self.timer.start()
+
+    def reconfigure(self):
+        if self.text:
+            self.layout_text()
+            self.place()
+            self.update()
+
+    # ----------------------------------------------------------- layout
+    def screen_geo(self):
+        sc = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        return sc.availableGeometry()
+
+    def layout_text(self):
+        st = self.st
+        f = QFont(st["sub_font"])
+        f.setPixelSize(int(st["sub_size"]))
+        f.setBold(bool(st["sub_bold"]))
+        f.setStyleStrategy(QFont.PreferAntialias)
+        self.font_ = f
+        fm = QFontMetricsF(f)
+        geo = self.screen_geo()
+        maxw = max(300.0, geo.width() * int(st["sub_width"]) / 100.0 - 2 * self.pad)
+        lines, cur = [], ""
+        for word in self.text.split(" "):
+            trial = (cur + " " + word).strip()
+            if cur and fm.horizontalAdvance(trial) > maxw:
+                lines.append(cur)
+                cur = word
+            else:
+                cur = trial
+        if cur:
+            lines.append(cur)
+        self.lines = lines[:4] if len(lines) > 4 else lines
+        if len(lines) > 4:
+            self.lines[-1] = self.lines[-1] + " ..."
+        self.line_w = [fm.horizontalAdvance(l) for l in self.lines]
+        self.lh = fm.height() * 1.12
+        self.maxw = maxw
+
+    def place(self):
+        geo = self.screen_geo()
+        w = int(self.maxw + 2 * self.pad)
+        h = int(self.lh * len(self.lines) + 2 * self.pad)
+        x = geo.x() + (geo.width() - w) // 2
+        pos = self.st["sub_pos"]
+        off = int(self.st["sub_offset"])
+        if pos == "Top":
+            y = geo.y() + off
+        elif pos == "Centre":
+            y = geo.y() + (geo.height() - h) // 2
+        else:
+            y = geo.y() + geo.height() - h - off
+        self.setGeometry(x, y, w, h)
+
+    # ------------------------------------------------------------- tick
+    def progress(self):
+        mode = self.st["sub_anim"]
+        if mode in ("Instant", "Fade") or self.seconds <= 0.25:
+            return 1.0
+        return min(1.0, (self.now() - self.t0) / max(0.3, self.seconds))
+
+    def tick(self):
+        t = self.now()
+        dt = min(0.05, t - self.last)
+        self.last = t
+        if self.hide_at is not None and t >= self.hide_at:
+            self.target = 0.0
+        speed = 7.0 if self.st["sub_anim"] != "Fade" else 3.5
+        if self.target > self.opacity:
+            self.opacity = min(1.0, self.opacity + dt * speed)
+        else:
+            self.opacity = max(0.0, self.opacity - dt * 5.0)
+        if self.target == 0.0 and self.opacity <= 0.01:
+            self.opacity = 0.0
+            self.hide()
+            self.text = ""
+            self.timer.stop()
+            return
+        if (self.target == 1.0 and self.opacity >= 1.0
+                and self.progress() >= 1.0 and self.hide_at is None):
+            self.timer.stop()          # fully shown: nothing left to animate
+        self.update()
+
+    # ------------------------------------------------------------ paint
+    def paintEvent(self, ev):
+        if not self.lines:
+            return
+        st = self.st
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing |
+                         QPainter.SmoothPixmapTransform)
+        p.setOpacity(self.opacity)
+        frac = self.progress()
+        total = sum(len(l) for l in self.lines)
+        if st["sub_anim"] == "Word by word":
+            words = self.text.split(" ")
+            keep = max(1, int(math.ceil(len(words) * frac)))
+            shown = len(" ".join(words[:keep]))
+        else:
+            shown = int(math.ceil(total * frac))
+        fm = QFontMetricsF(self.font_)
+        main = QColor(st["sub_color"])
+        edge = QColor(st["sub_edge"])
+        effect = st["sub_effect"]
+        W = float(self.width())
+        if effect == "Box" and self.line_w:
+            bw = max(self.line_w) + 2 * self.pad * 0.8
+            bh = self.lh * len(self.lines) + self.pad * 0.8
+            bg = QColor(st["sub_bg"])
+            bg.setAlphaF(float(st["sub_bgalpha"]))
+            p.setPen(Qt.NoPen)
+            p.setBrush(bg)
+            p.drawRoundedRect(QRectF((W - bw) / 2, self.pad * 0.6, bw, bh), 12, 12)
+        left = shown
+        y = self.pad + fm.ascent()
+        for text, tw in zip(self.lines, self.line_w):
+            part = text[:max(0, left)]
+            left -= len(text) + 1
+            if part:
+                x = (W - tw) / 2.0
+                path = QPainterPath()
+                path.addText(QPointF(x, y), self.font_, part)
+                self.draw_path(p, path, main, edge, effect)
+            y += self.lh
+        p.end()
+
+    def draw_path(self, p, path, main, edge, effect):
+        size = float(self.st["sub_size"])
+        p.setBrush(Qt.NoBrush)
+        if effect == "Outline":
+            pen = QPen(edge, max(2.0, size / 7.0))
+            pen.setJoinStyle(Qt.RoundJoin)
+            p.setPen(pen)
+            p.drawPath(path)
+        elif effect == "Shadow":
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(0, 0, 0, 160))
+            p.drawPath(path.translated(max(1.5, size / 14.0), max(1.5, size / 14.0)))
+        elif effect == "Glow":
+            for w_, a_ in ((size / 2.2, 0.07), (size / 3.2, 0.11), (size / 5.0, 0.18),
+                           (size / 8.0, 0.30)):
+                c = QColor(edge if edge.lightness() > 40 else main)
+                c.setAlphaF(a_)
+                pen = QPen(c, w_)
+                pen.setJoinStyle(Qt.RoundJoin)
+                p.setPen(pen)
+                p.drawPath(path)
+        elif effect == "Box":
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(0, 0, 0, 90))
+            p.drawPath(path.translated(1.2, 1.2))
+        p.setPen(Qt.NoPen)
+        p.setBrush(main)
+        p.drawPath(path)
+
+
+class SubtitleCard(QWidget):
+    """The subtitle controls shown on the Settings page."""
+
+    def __init__(self, style, overlay):
+        super().__init__()
+        self.style, self.overlay = style, overlay
+        self.loading = True
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 8, 0, 0)
+        h = QLabel("SUBTITLES")
+        h.setObjectName("head")
+        lay.addWidget(h)
+        on = QCheckBox("Show subtitles while Optimus speaks")
+        on.setChecked(bool(style["sub_on"]))
+        on.toggled.connect(lambda v: self.set("sub_on", bool(v)))
+        lay.addWidget(on)
+        g = QGridLayout()
+        g.setColumnStretch(1, 1)
+        r = [0]
+
+        def row(label, widget):
+            g.addWidget(QLabel(label), r[0], 0)
+            g.addWidget(widget, r[0], 1)
+            r[0] += 1
+
+        font = QFontComboBox()
+        font.setCurrentFont(QFont(style["sub_font"]))
+        font.currentFontChanged.connect(lambda f: self.set("sub_font", f.family()))
+        row("Font", font)
+
+        def slider(key, lo, hi, label, cast=int, scale=1):
+            s = QSlider(Qt.Horizontal)
+            s.setRange(int(lo * scale), int(hi * scale))
+            s.setValue(int(float(style[key]) * scale))
+            s.valueChanged.connect(lambda v: self.set(key, cast(v / float(scale))))
+            row(label, s)
+
+        slider("sub_size", 14, 72, "Size")
+        bold = QCheckBox("Bold")
+        bold.setChecked(bool(style["sub_bold"]))
+        bold.toggled.connect(lambda v: self.set("sub_bold", bool(v)))
+        row("", bold)
+
+        def combo(key, items, label):
+            c = QComboBox()
+            c.addItems(items)
+            c.setCurrentText(str(style[key]))
+            c.currentTextChanged.connect(lambda v: self.set(key, v))
+            row(label, c)
+            return c
+
+        names = list(SUB_COLORS) + ["Custom..."]
+        cc = QComboBox()
+        cc.addItems(names)
+        cur = [n for n, v in SUB_COLORS.items() if v.lower() == str(style["sub_color"]).lower()]
+        cc.setCurrentText(cur[0] if cur else "Custom...")
+        cc.activated.connect(lambda i: self.pick_color(names[i], "sub_color", cc))
+        row("Text colour", cc)
+        combo("sub_effect", SUB_EFFECTS, "Effect")
+        ec = QPushButton("Outline / glow colour...")
+        ec.clicked.connect(lambda: self.pick_custom("sub_edge"))
+        row("", ec)
+        bc = QPushButton("Box colour...")
+        bc.clicked.connect(lambda: self.pick_custom("sub_bg"))
+        row("", bc)
+        slider("sub_bgalpha", 0.0, 1.0, "Box opacity", float, 100)
+        combo("sub_pos", SUB_POS, "Position")
+        slider("sub_offset", 0, 400, "Distance from edge")
+        slider("sub_width", 30, 100, "Width (% of screen)")
+        combo("sub_anim", SUB_ANIM, "Animation")
+        slider("sub_hold", 300, 5000, "Stay after speech (ms)")
+        lay.addLayout(g)
+        r2 = QHBoxLayout()
+        pv = QPushButton("PREVIEW")
+        pv.clicked.connect(self.preview)
+        rs = QPushButton("RESET SUBTITLES")
+        rs.clicked.connect(self.reset)
+        r2.addWidget(pv)
+        r2.addWidget(rs)
+        r2.addStretch(1)
+        lay.addLayout(r2)
+        self.loading = False
+
+    def set(self, key, val):
+        if self.loading:
+            return
+        self.style.d[key] = val
+        self.style.save()
+        self.overlay.reconfigure()
+
+    def pick_color(self, name, key, combo):
+        if name == "Custom...":
+            self.pick_custom(key)
+        else:
+            self.set(key, SUB_COLORS[name])
+
+    def pick_custom(self, key):
+        c = QColorDialog.getColor(QColor(self.style[key]), self, "Pick a colour")
+        if c.isValid():
+            self.set(key, c.name())
+
+    def preview(self):
+        self.overlay.show_text("This is how your subtitles will look, sir. "
+                               "Change anything and press preview again.", 3.5)
+        self.overlay.hide_text(4800)
+
+    def reset(self):
+        for k in list(DEFAULT_STYLE):
+            if k.startswith("sub_"):
+                self.style.d[k] = DEFAULT_STYLE[k]
+        self.style.save()
+        self.overlay.reconfigure()
+
+
+# ================================================================ emblems
+class EmblemPage(QWidget):
+    """All the logos Optimus can wear on its orb and tray icon."""
+
+    def __init__(self, send):
+        super().__init__()
+        self.setObjectName("page")
+        self.send = send
+        self.buttons = {}
+        self.current = ""
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 20, 24, 20)
+        t = QLabel("EMBLEMS")
+        t.setObjectName("head")
+        lay.addWidget(t)
+        self.note = QLabel("Click an emblem to put it on the orb and the tray icon.")
+        self.note.setObjectName("sub")
+        lay.addWidget(self.note)
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setFrameShape(QFrame.NoFrame)
+        self.body = QWidget()
+        self.body.setObjectName("scrollbody")
+        self.grid = QGridLayout(self.body)
+        self.grid.setSpacing(12)
+        sc.setWidget(self.body)
+        lay.addWidget(sc, 1)
+
+    def set_logos(self, items, current):
+        for b in self.buttons.values():
+            b.deleteLater()
+        self.buttons = {}
+        self.current = current or ""
+        cols = 5
+        for i, (label, rel) in enumerate(items):
+            path = os.path.join(APP_DIR, rel)
+            pm = QPixmap(path)
+            b = QToolButton()
+            b.setText(label)
+            b.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+            b.setCheckable(True)
+            b.setMinimumSize(150, 150)
+            if not pm.isNull():
+                b.setIcon(QIcon(pm.scaled(96, 96, Qt.KeepAspectRatio,
+                                          Qt.SmoothTransformation)))
+                b.setIconSize(QSize(96, 96))
+            b.setStyleSheet("QToolButton { padding: 8px; background: rgba(120,140,170,25);"
+                            " border: 1px solid rgba(160,180,210,70); }"
+                            " QToolButton:hover { border-color: #ffffff; }"
+                            " QToolButton:checked { border: 2px solid #9db8dd;"
+                            " background: rgba(157,184,221,60); }")
+            b.clicked.connect(lambda _=False, r=rel: self.pick(r))
+            self.grid.addWidget(b, i // cols, i % cols)
+            self.buttons[rel] = b
+        self.grid.setRowStretch(len(items) // cols + 1, 1)
+        self.mark()
+        self.note.setText("%d emblems. Click one to put it on the orb and the "
+                          "tray icon." % len(items) if items else
+                          "No emblems found in the logos folder next to Optimus.")
+
+    def mark(self):
+        for rel, b in self.buttons.items():
+            b.setChecked(rel == self.current)
+
+    def pick(self, rel):
+        self.current = rel
+        self.mark()
+        self.send({"t": "act", "a": "logo", "rel": rel})
+
+
 # ================================================================ pages & app
 def build_qss(pal, st):
     c1, c2 = pal.c1.name(), pal.c2.name()
@@ -2236,8 +2651,376 @@ class StyleDrawer(QWidget):
         self.apply_cb(rebuild=True)
 
 
+# ====================================================== intro + orb (Qt, 60 fps)
+def _ease(t):
+    t = max(0.0, min(1.0, t))
+    return 1 - (1 - t) ** 3
+
+
+def _spaced(text):
+    return "   ".join(" ".join(w) for w in text.split(" "))
+
+
+def _col(c, a=1.0):
+    q = QColor(c)
+    q.setAlphaF(max(0.0, min(1.0, a)))
+    return q
+
+
+class IntroOverlay(QWidget):
+    """The start-up scene, drawn full screen with anti-aliasing at 60 fps."""
+    DUR = {"Converge": 4.8, "Vibranium Pulse": 4.6, "Orbit Lock": 4.8, "Hex Grid": 4.6}
+
+    def __init__(self):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+                         | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.timer = QTimer(self)
+        self.timer.setTimerType(Qt.PreciseTimer)
+        self.timer.setInterval(16)
+        self.timer.timeout.connect(self.update)
+        self.name, self.t0, self.dots = "Converge", 0.0, []
+        self.ca, self.cb = QColor("#8fefff"), QColor("#cfeaff")
+        self.logo = None
+
+    def play(self, name, ca, cb, logo_path=""):
+        scr = QApplication.primaryScreen().geometry()
+        self.setGeometry(scr)
+        self.name = name if name in self.DUR else "Converge"
+        self.ca, self.cb = QColor(ca), QColor(cb)
+        self.logo = QPixmap(logo_path) if logo_path and os.path.exists(logo_path) else None
+        rnd = random.Random()
+        w, h = scr.width(), scr.height()
+        self.dots = []
+        for _ in range(240):
+            a = rnd.uniform(0, math.tau)
+            far = max(w, h) * rnd.uniform(0.7, 1.0)
+            self.dots.append((w / 2 + math.cos(a) * far, h / 2 + math.sin(a) * far, a,
+                              rnd.uniform(0, 0.7), rnd.random() < 0.5, rnd.uniform(1.2, 2.4)))
+        self.t0 = time.perf_counter()
+        self.show()
+        self.timer.start()
+
+    def paintEvent(self, ev):
+        t = time.perf_counter() - self.t0
+        total = self.DUR[self.name]
+        if t >= total:
+            self.timer.stop()
+            self.hide()
+            return
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing | QPainter.SmoothPixmapTransform)
+        w, h = self.width(), self.height()
+        env = min(1.0, t / 0.6, (total - t) / 0.8)
+        p.fillRect(self.rect(), QColor(0, 3, 8, int(205 * max(0.0, env))))
+        getattr(self, "scene_" + self.name.split()[-1].lower())(p, t, w, h)
+        p.end()
+
+    def label(self, p, text, cx, y, k, size, color=None, spaced=True):
+        f = QFont(p.font())
+        f.setPixelSize(size)
+        f.setBold(True)
+        f.setLetterSpacing(QFont.AbsoluteSpacing, size * 0.35)
+        p.setFont(f)
+        p.setPen(_col(color or self.cb, k))
+        p.drawText(QRectF(0, y - size, self.width(), size * 2), Qt.AlignHCenter | Qt.AlignVCenter, text)
+
+    def scene_converge(self, p, t, w, h):
+        cx, cy, ring = w / 2, h / 2, 150
+        for sx, sy, ang, delay, first, size in self.dots:
+            k = _ease((t - delay) / 2.0)
+            tx, ty = cx + math.cos(ang) * ring, cy + math.sin(ang) * ring
+            x, y = sx + (tx - sx) * k, sy + (ty - sy) * k
+            if t > 3.0:
+                sp = (t - 3.0) * 38
+                x += math.cos(ang) * sp
+                y += math.sin(ang) * sp
+            fade = min(1.0, (4.8 - t) / 0.8)
+            p.setPen(Qt.NoPen)
+            col = self.ca if first else self.cb
+            p.setBrush(_col(col, (0.25 + 0.75 * k) * fade * 0.35))
+            p.drawEllipse(QPointF(x, y), size * 2.6, size * 2.6)
+            p.setBrush(_col(col, (0.45 + 0.55 * k) * fade))
+            p.drawEllipse(QPointF(x, y), size, size)
+        if t > 2.0:
+            kk = _ease((t - 2.0)) * max(0.0, 1 - (t - 3.8) / 0.8)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(_col(self.ca, kk * 0.85), 1.4))
+            p.drawEllipse(QPointF(cx, cy), ring, ring)
+            p.setPen(QPen(_col(self.cb, kk * 0.4), 1.0))
+            p.drawEllipse(QPointF(cx, cy), ring + 10, ring + 10)
+        k = _ease((t - 2.2) / 0.8) * min(1.0, (4.8 - t) / 0.6)
+        self.label(p, "ALL SYSTEMS NOMINAL", cx, cy, k, 24)
+
+    def scene_pulse(self, p, t, w, h):
+        cx, cy, reach = w / 2, h / 2, min(w, h) * 0.55
+        p.setBrush(Qt.NoBrush)
+        for i in range(5):
+            age = (t - 0.25 - i * 0.42) / 2.4
+            if 0 < age < 1:
+                r = _ease(age) * reach
+                p.setPen(QPen(_col(self.ca if i % 2 == 0 else self.cb, 1 - age), 2.2 if i == 0 else 1.2))
+                p.drawEllipse(QPointF(cx, cy), r, r)
+        self.logo_at(p, cx, cy, 150, _ease((t - 0.3) / 0.6))
+        k = _ease((t - 1.0) / 0.8) * min(1.0, (4.6 - t) / 0.6)
+        self.label(p, "OPTIMUS ONLINE", cx, cy + 150, k, 22)
+
+    def scene_lock(self, p, t, w, h):
+        cx, cy = w / 2, h / 2
+        grow = _ease(t / 1.0)
+        p.setBrush(Qt.NoBrush)
+        for i, (rad, speed, cnt) in enumerate(((120, 70, 3), (160, -50, 4), (200, 30, 5))):
+            r = rad * grow
+            span = 360.0 / cnt
+            p.setPen(QPen(_col(self.ca if i != 1 else self.cb, 0.9), 2.2 if i != 1 else 1.2))
+            for s in range(cnt):
+                st = ((t * speed + s * span) % 360)
+                p.drawArc(QRectF(cx - r, cy - r, 2 * r, 2 * r), int(-st * 16), int(-span * 0.62 * 16))
+        r = 215 * grow
+        for deg in range(0, 360, 6):
+            a = math.radians(deg + t * 6)
+            ln = 12 if deg % 30 == 0 else 5
+            p.setPen(QPen(_col(self.ca, 0.55), 1.0))
+            p.drawLine(QPointF(cx + math.cos(a) * r, cy + math.sin(a) * r),
+                       QPointF(cx + math.cos(a) * (r + ln), cy + math.sin(a) * (r + ln)))
+        self.logo_at(p, cx, cy, 150, _ease((t - 0.4) / 0.6))
+        k = _ease((t - 1.4) / 0.7) * min(1.0, (4.8 - t) / 0.6)
+        self.label(p, "IDENTITY CONFIRMED", cx, cy + 260, k, 20)
+        self.label(p, "Optimus is ready.", cx, cy + 296, k, 14, self.ca)
+
+    def scene_grid(self, p, t, w, h):
+        cx, cy, r = w / 2, h / 2, 40.0
+        dx, dy = r * 1.5, r * math.sqrt(3) / 2.0
+        front, band = t * 0.30 * max(w, h), 260.0
+        p.setBrush(Qt.NoBrush)
+        for i in range(-1, int(w / dx) + 3):
+            for j in range(-1, int(h / (2 * dy)) + 3):
+                x, y = i * dx, j * 2 * dy + (dy if i % 2 else 0)
+                k = 1 - abs(math.hypot(x - cx, y - cy) - front) / band
+                if k <= 0.04:
+                    continue
+                k *= 0.9 * max(0.0, 1 - max(0, t - 3.4) / 1.2)
+                p.setPen(QPen(_col(self.ca if (i + j) % 3 else self.cb, k), 1.0))
+                p.drawPolygon([QPointF(x + (r - 3) * math.cos(math.radians(60 * a)),
+                                       y + (r - 3) * math.sin(math.radians(60 * a))) for a in range(6)])
+        k = _ease((t - 1.3) / 0.7) * min(1.0, (4.6 - t) / 0.6)
+        self.label(p, "SYSTEMS ONLINE", cx, cy, k, 26)
+
+    def logo_at(self, p, cx, cy, size, k):
+        if self.logo is None or self.logo.isNull() or k <= 0:
+            return
+        p.save()
+        p.setOpacity(k)
+        path = QPainterPath()
+        path.addEllipse(QPointF(cx, cy), size / 2, size / 2)
+        p.setClipPath(path)
+        p.drawPixmap(QRectF(cx - size / 2, cy - size / 2, size, size), self.logo, QRectF(self.logo.rect()))
+        p.restore()
+
+
+class OrbWindow(QWidget):
+    """Optimus's floating orb: anti-aliased, 60 fps, draggable."""
+
+    def __init__(self, send, open_deck):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+                         | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setMouseTracking(True)
+        self.send, self.open_deck = send, open_deck
+        self.size_px, self.mode, self.level, self.lvl_s = 140, "idle", 0.0, 0.0
+        self.color = QColor("#8fefff")
+        self.style_name, self.logo_rel, self.logo = "logo", "", None
+        self.angle, self.hover, self.want_hover = 0.0, 0.0, 0.0
+        self.drag, self.moved, self.want_visible = None, False, True
+        self.ripples = []
+        self.last = time.perf_counter()
+        self.timer = QTimer(self)
+        self.timer.setTimerType(Qt.PreciseTimer)
+        self.timer.setInterval(16)
+        self.timer.timeout.connect(self.tick)
+        self.resize(140, 140)
+
+    def ratio(self):
+        try:
+            return max(1.0, float(QApplication.primaryScreen().devicePixelRatio()))
+        except Exception:
+            return 1.0
+
+    def keep_on_screen(self, pos):
+        for scr in QApplication.screens():
+            g = scr.availableGeometry()
+            if g.contains(QPoint(pos.x() + self.size_px // 2, pos.y() + self.size_px // 2)):
+                return pos
+        g = QApplication.primaryScreen().availableGeometry()
+        return QPoint(g.right() - self.size_px - 8, g.bottom() - self.size_px - 8)
+
+    def apply(self, m):
+        k = self.ratio()          # Optimus counts real pixels, Qt counts scaled ones
+        size = max(60, int(int(m.get("s", 170)) / k))
+        if size != self.size_px:
+            self.size_px = size
+            self.resize(size, size)
+        self.mode = m.get("m", "idle")
+        self.level = float(m.get("l", 0.0))
+        self.color = QColor(m.get("c", "#8fefff"))
+        self.style_name = m.get("st", "logo")
+        rel = m.get("lg", "")
+        if rel != self.logo_rel:
+            self.logo_rel = rel
+            path = os.path.join(APP_DIR, rel) if rel else ""
+            self.logo = QPixmap(path) if path and os.path.exists(path) else None
+        self.setWindowOpacity(float(m.get("a", 1.0)))
+        if self.drag is None:
+            pos = self.keep_on_screen(QPoint(int(int(m.get("x", 0)) / k), int(int(m.get("y", 0)) / k)))
+            if pos != self.pos():
+                self.move(pos)
+        vis = bool(m.get("v", True))
+        if vis != self.want_visible or (vis and not self.isVisible()):
+            self.want_visible = vis
+            if vis:
+                self.show()
+                self.timer.start()
+                self.last = time.perf_counter()
+            else:
+                self.timer.stop()
+                self.hide()
+
+    def tick(self):
+        now = time.perf_counter()
+        dt = min(0.05, now - self.last)
+        self.last = now
+        speed = {"idle": 24, "listening": 70, "thinking": 210, "speaking": 110, "muted": 0}.get(self.mode, 24)
+        self.angle = (self.angle + (speed + self.hover * 120) * dt) % 360
+        target = min(1.0, self.level * (6.0 if self.mode == "listening" else 3.0)) \
+            if self.mode in ("listening", "speaking") else 0.0
+        self.lvl_s += (target - self.lvl_s) * min(1.0, dt * 14)
+        self.hover += (self.want_hover - self.hover) * min(1.0, dt * 9)
+        self.ripples = [r for r in self.ripples if now - r < 0.9]
+        self.update()
+
+    def paintEvent(self, ev):
+        now = time.perf_counter()
+        S = float(self.size_px)
+        c = QPointF(S / 2, S / 2)
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        rate = {"speaking": 7.0, "listening": 4.0, "thinking": 5.0}.get(self.mode, 1.3)
+        pulse = (math.sin(now * rate) + 1) / 2
+        if self.mode in ("listening", "speaking"):
+            pulse = max(pulse * 0.4, self.lvl_s)
+        if self.mode == "muted":
+            pulse = 0.0
+        col = self.color
+        g = QRadialGradient(c, S * 0.5)
+        g.setColorAt(0.0, _col(col, 0.0))
+        g.setColorAt(0.55, _col(col, 0.10 + 0.22 * pulse + 0.10 * self.hover))
+        g.setColorAt(1.0, _col(col, 0.0))
+        p.setPen(Qt.NoPen)
+        p.setBrush(g)
+        p.drawEllipse(c, S * 0.5, S * 0.5)
+        # tick ring
+        p.setBrush(Qt.NoBrush)
+        rr = S * 0.45
+        for i in range(60):
+            a = math.radians(i * 6 + self.angle * 0.4)
+            ln = S * (0.035 if i % 5 == 0 else 0.016)
+            p.setPen(QPen(_col(col, 0.75 if i % 5 == 0 else 0.35), 1.2))
+            p.drawLine(QPointF(c.x() + math.cos(a) * rr, c.y() + math.sin(a) * rr),
+                       QPointF(c.x() + math.cos(a) * (rr - ln), c.y() + math.sin(a) * (rr - ln)))
+        # arcs
+        for r_k, spd, cnt, w_ in ((0.40, 1.0, 3, 2.0), (0.355, -1.6, 2, 1.3)):
+            r = S * r_k
+            span = 360.0 / cnt
+            p.setPen(QPen(_col(col, 0.9), w_, Qt.SolidLine, Qt.RoundCap))
+            for s in range(cnt):
+                st = (self.angle * spd + s * span) % 360
+                p.drawArc(QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r), int(-st * 16), int(-span * 0.55 * 16))
+        # core
+        core = S * (0.27 + 0.02 * pulse + 0.035 * self.lvl_s + 0.012 * self.hover)
+        p.setPen(QPen(_col(col, 0.95), 1.6))
+        p.setBrush(QColor(2, 8, 14, 235))
+        p.drawEllipse(c, core, core)
+        if self.logo is not None and not self.logo.isNull() and self.style_name == "logo":
+            path = QPainterPath()
+            path.addEllipse(c, core - 2, core - 2)
+            p.save()
+            p.setClipPath(path)
+            p.drawPixmap(QRectF(c.x() - core, c.y() - core, 2 * core, 2 * core), self.logo,
+                         QRectF(self.logo.rect()))
+            p.restore()
+        else:
+            g2 = QRadialGradient(c, core)
+            g2.setColorAt(0.0, _col(QColor("#ffffff"), 0.85))
+            g2.setColorAt(0.35, _col(col, 0.8))
+            g2.setColorAt(1.0, _col(col, 0.0))
+            p.setPen(Qt.NoPen)
+            p.setBrush(g2)
+            p.drawEllipse(c, core * (0.8 + 0.2 * pulse), core * (0.8 + 0.2 * pulse))
+        if self.mode == "thinking":
+            for i in range(6):
+                a = math.radians(self.angle * 2 + i * 60)
+                p.setPen(Qt.NoPen)
+                p.setBrush(_col(col, 0.9))
+                p.drawEllipse(QPointF(c.x() + math.cos(a) * S * 0.31, c.y() + math.sin(a) * S * 0.31), 2.4, 2.4)
+        for t0 in self.ripples:
+            age = (now - t0) / 0.9
+            r = S * (0.30 + age * 0.18)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(_col(col, (1 - age) * 0.8), 1.5))
+            p.drawEllipse(c, r, r)
+        p.end()
+
+    # ---- mouse
+    def enterEvent(self, ev):
+        self.want_hover = 1.0
+        self.ripples.append(time.perf_counter())
+
+    def leaveEvent(self, ev):
+        self.want_hover = 0.0
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.LeftButton:
+            self.drag = ev.globalPosition().toPoint() - self.pos()
+            self.moved = False
+
+    def mouseMoveEvent(self, ev):
+        if self.drag is not None and ev.buttons() & Qt.LeftButton:
+            self.moved = True
+            self.move(ev.globalPosition().toPoint() - self.drag)
+
+    def mouseReleaseEvent(self, ev):
+        if ev.button() == Qt.LeftButton and self.drag is not None:
+            self.drag = None
+            if self.moved:
+                k = self.ratio()
+                self.send({"t": "orb", "cmd": ["pos", int(self.x() * k), int(self.y() * k)]})
+
+    def mouseDoubleClickEvent(self, ev):
+        self.ripples.append(time.perf_counter())
+        self.send({"t": "act", "a": "wake"})
+
+    def wheelEvent(self, ev):
+        self.send({"t": "orb", "cmd": ["size", 10 if ev.angleDelta().y() > 0 else -10]})
+
+    def contextMenuEvent(self, ev):
+        m = QMenu(self)
+        m.setStyleSheet("QMenu{background:#050b12;color:#dff6ff;border:1px solid #1d4a5e;padding:4px}"
+                        "QMenu::item{padding:6px 22px}QMenu::item:selected{background:#12394d}")
+        acts = [("Wake / listen", lambda: self.send({"t": "act", "a": "wake"})),
+                ("Stop speaking", lambda: self.send({"t": "act", "a": "stop"})),
+                ("Mute / unmute", lambda: self.send({"t": "act", "a": "mute"})),
+                ("Take a screenshot", lambda: self.send({"t": "act", "a": "screenshot"})),
+                ("Open Command Deck", self.open_deck),
+                ("Hide orb", lambda: self.send({"t": "orb", "cmd": ["visible", False]}))]
+        for label, fn in acts:
+            m.addAction(label).triggered.connect(fn)
+        m.exec(ev.globalPos())
+
+
 class MainWindow(QMainWindow):
-    PAGES = ("DASHBOARD", "CONSOLE", "VOICE && ORB", "SETTINGS")
+    PAGES = ("DASHBOARD", "CONSOLE", "VOICE && ORB", "EMBLEMS", "SETTINGS")
 
     def __init__(self, style, demo=False, port=None):
         super().__init__()
@@ -2251,11 +3034,22 @@ class MainWindow(QMainWindow):
         self.dash = DashView(style, self.model)
         self.console = ConsolePage(self.send)
         self.voice = VoicePage(self.send)
+        self.overlay = SubtitleOverlay(style)
+        self.intro = IntroOverlay()
+        self.orbw = OrbWindow(self.send, self.bring_up) if port else None
+        self.emblems = EmblemPage(self.send)
         self.settings = SettingsPage(self.send, style, self.restyle)
+        sl = self.settings.layout()
+        sl.insertWidget(sl.count() - 1, SubtitleCard(style, self.overlay))
         self.drawer = StyleDrawer(style, self.restyle)
         self.drawer.hide()
         self.stack = QStackedWidget()
-        for w in (self.dash, self.console, self.voice, self.settings):
+        settings_scroll = QScrollArea()
+        settings_scroll.setWidgetResizable(True)
+        settings_scroll.setFrameShape(QFrame.NoFrame)
+        settings_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        settings_scroll.setWidget(self.settings)
+        for w in (self.dash, self.console, self.voice, self.emblems, settings_scroll):
             self.stack.addWidget(w)
         self.nav = QWidget()
         self.nav.setObjectName("nav")
@@ -2300,6 +3094,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(c)
         for seq, fn in (("F11", self.toggle_full), ("Ctrl+1", lambda: self.goto(0)), ("Ctrl+2", lambda: self.goto(1)),
                         ("Ctrl+3", lambda: self.goto(2)), ("Ctrl+4", lambda: self.goto(3)),
+                        ("Ctrl+5", lambda: self.goto(4)),
                         ("Ctrl+S", self.toggle_drawer)):
             QShortcut(QKeySequence(seq), self, activated=fn)
         QShortcut(QKeySequence("Esc"), self, activated=self.esc)
@@ -2310,6 +3105,10 @@ class MainWindow(QMainWindow):
             self.demo_timer = QTimer(self)
             self.demo_timer.timeout.connect(self.demo_tick)
             self.demo_timer.start(500)
+            import glob
+            logos = sorted(glob.glob(os.path.join(APP_DIR, "logos", "*.png")))
+            self.emblems.set_logos([(os.path.splitext(os.path.basename(f))[0].title(),
+                                     "logos/" + os.path.basename(f)) for f in logos], "")
             self.demo_tick()
             self.status.setText("DEMO DATA")
         elif port:
@@ -2336,14 +3135,29 @@ class MainWindow(QMainWindow):
             self.hello_data = m
             self.voice.hello(m)
             self.settings.hello(m)
+            self.emblems.set_logos(m.get("logos") or [], m.get("logo") or "")
             self.status.setText("LIVE")
+            if self.orbw is not None:
+                self.send({"t": "orbready"})
         elif t == "event":
             self.console.add(m.get("kind", ""), m.get("text", ""), self.dash.art.pal)
         elif t == "raise":
             self.bring_up()
+        elif t == "o":
+            if self.orbw is not None:
+                self.orbw.apply(m)
+        elif t == "intro":
+            self.intro.play(m.get("name", "Converge"), m.get("a", "#8fefff"),
+                            m.get("b", "#cfeaff"), m.get("logo", ""))
         elif t == "hide":
             self.hide()
             self.send({"t": "vis", "v": False})
+        elif t == "sub":
+            if m.get("hide") is not None:
+                delay = int(m.get("hide"))
+                self.overlay.hide_text(delay if delay < 500 else int(self.style["sub_hold"]))
+            else:
+                self.overlay.show_text(m.get("text", ""), float(m.get("seconds") or 0))
         elif t == "popup":
             self.goto(0)
             self.dash.open_detail(str(m.get("key", "cpu")))
