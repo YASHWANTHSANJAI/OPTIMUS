@@ -46,3 +46,8 @@ usage_log.json
 # Command Deck local files
 deck_style.json
 deck.log
+
+latency_log.csv
+telegram_audit.log
+memory_index.db
+*.moved

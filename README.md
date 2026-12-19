@@ -19,6 +19,8 @@ Local speech recognition · natural voices · long-term memory · live laptop vi
 
 ---
 
+<p align="center"><img src="docs/demo.gif" alt="Optimus start-up animation and Command Deck" width="720"></p>
+
 ## At a glance
 
 | | |
@@ -43,6 +45,14 @@ Panels on both sides, a ring of ten sectors in the middle. Hover for values, **c
 <td width="50%"><img src="docs/detail-apps.png" alt="App usage detail"><br><sub><b>App usage</b> · pie chart and per-app time</sub></td>
 </tr>
 </table>
+
+### Start-up system scan
+On start-up Optimus checks eight parts of your PC one by one (processor, memory, graphics, storage, network, audio, voice engine, brain), then shows **ALL SYSTEMS NOMINAL**. If something is wrong it says how many parts need attention. It always uses your Command Deck colours.
+
+### Orb & Effects (Ctrl+6)
+Every orb setting (orbit sparks, comet tails, voice waves, rings, dust/stars/embers, logo spin, bounce, opacity), the start-up animation choice with previews, and on/off switches for the deck's own animations.
+
+<img src="docs/effects.png" alt="Orb and Effects page" width="100%">
 
 ### Style Studio (Ctrl+S)
 
@@ -81,7 +91,7 @@ Panels on both sides, a ring of ten sectors in the middle. Hover for values, **c
 
 <sub>The floating orb: idle, listening, thinking and speaking.</sub>
 
-<img src="docs/startup-intro.png" alt="Start-up intro animation" width="100%">
+<img src="docs/startup-intro.png" alt="Start-up system scan" width="100%">
 
 <sub>The start-up "All systems nominal" animation (three moments).</sub>
 
@@ -165,30 +175,6 @@ python optimus.py
 1. Download the voice files `kokoro-v1.0.onnx` (or the smaller `kokoro-v1.0.int8.onnx`) and `voices-v1.0.bin` from the kokoro-onnx releases page and put them next to `optimus.py`
 2. *(Optional)* Local brain: install Ollama, then `ollama pull llama3.2`
 3. *(Optional)* Voice lock: put a speaker model named `speaker_model.onnx` next to the program and enrol your voice
-4. The first start downloads the speech model, so give it a minute. The dashboard opens, then say **"Optimus, what time is it?"**
-
-| Command line option | What it does |
-|---|---|
-| `--panel` | Opens the control panel on start |
-| `--make-shortcut` | Adds Desktop and Start menu shortcuts, then exits |
-| `--import-logos "<path>"` | Cuts a sheet of logos into separate emblems, then exits |
-
----
-
-## Quick start
-
-**Requirements:** Windows 10/11 · Python 3.10+ (tick "Add Python to PATH") · microphone and speakers · about 3 GB free for models · optional NVIDIA GPU · optional [Ollama](https://ollama.com)
-
-```bash
-git clone https://github.com/YASHWANTHSANJAI/OPTIMUS.git
-cd OPTIMUS
-pip install -r requirements.txt
-python optimus.py
-```
-
-1. Download the voice files `kokoro-v1.0.onnx` (or the smaller `kokoro-v1.0.int8.onnx`) and `voices-v1.0.bin` from the kokoro-onnx releases page and put them next to `optimus.py`
-2. *(Optional)* Local brain: install Ollama, then `ollama pull llama3.2`
-3. *(Optional)* Voice lock: put a speaker model named `speaker_model.onnx` next to the program and enrol your voice
 4. The first start downloads the speech model, so give it a minute. The Command Deck opens, then say **"Optimus, what time is it?"**
 
 Preview the interface alone with sample data: `python optimus_deck.py --demo`
@@ -198,12 +184,49 @@ Preview the interface alone with sample data: `python optimus_deck.py --demo`
 | `--panel` | Opens the classic control panel on start |
 | `--make-shortcut` | Adds Desktop and Start menu shortcuts, then exits |
 | `--import-logos "<path>"` | Cuts a sheet of logos into separate emblems, then exits |
+| `--latency` | Prints median and p90 timings from `latency_log.csv` |
+| `--memory` | Lists what Optimus remembers (`--memory delete 3`, `--memory add "text"`) |
+| `--store-secrets` | Moves the API key and Telegram files into Windows Credential Manager |
+| `--setup-email` | Connects a read-only mailbox (IMAP app password) |
+| `--voice-test` | Measures voice speed and writes a test clip |
 
 Keyboard in the deck: `F11` fullscreen · `Ctrl+S` Style Studio · `Ctrl+1..4` pages · `Esc` close a detail view.
 
 ---
 
+## Modes, briefing and tools
+
+- **Work modes**: say "study mode", "coding mode", "gaming mode" or "night mode" (or pick one on the Voice & Orb page). Each switches theme, voice, answer style and break nudges together; "normal mode" restores your earlier settings
+- **Personality**: "be terse", "be playful", "be formal"
+- **Morning briefing**: "brief me" gives time, weather, calendar, reminders and your to-do list; it also plays once each morning
+- **Break nudges**: a gentle reminder after a long stretch at the laptop (off in gaming and night mode)
+- **Calendar and email (read-only)**: put a private iCal link in `settings.json` as `calendar_ics`; run `--setup-email` for unread mail. Nothing is ever written or sent
+- **Smart routing**: short chat stays on the local model, harder questions go to Claude when an API key exists (`brain_route`: `auto`, `local` or `online`). The Claude model is the `online_model` setting
+- **Tool calling**: with an API key, Claude can call a small set of tools (time, weather, to-do, timers, calendar, unread mail, remember a fact) instead of relying on phrase matching. Turn it off with `"tools": false`
+- **Memory**: facts and past chats are searched with SQLite full-text ranking, old days are condensed into short summaries, and `--memory` lets you view, add and delete items
+
+### Plugins
+
+Drop a file into `plugins/`. A plugin has a `NAME`, a `handle(text, words)` function that returns a reply or `None`, and optionally `TOOLS` that Claude can call. See `plugins/dice.py` and `plugins/unit_convert.py`.
+
+### Security notes
+
+- Telegram control only answers the paired chat; five wrong pairing attempts lock pairing for 15 minutes, and every command is logged to `telegram_audit.log`. `/unpair` revokes access
+- `--store-secrets` keeps the API key, Telegram token and email password in Windows Credential Manager instead of text files
+- Shutdown, restart, sleep and recycle ask for a spoken yes in your voice first
+
+### Latency
+
+Every spoken reply is timed from the end of your speech to the first word. After a few chats run `python optimus.py --latency` to see your own numbers; they depend on your CPU, GPU and models, so none are quoted here.
+
+### Tests
+
+`pip install pytest PySide6-Essentials` then `pytest -q`. Continuous integration runs the same tests on every push.
+
+---
+
 ## Try saying
+
 
 > "Optimus, what's the weather?" · "set a timer for ten minutes" · "take a screenshot" then "what's on my screen?" · "open Chrome" · "volume up" · "remind me to call home at six" · "change your voice to Nova" · "open dashboard" · "how long have I used the screen today?" · "what did I tell you yesterday?"
 
@@ -275,10 +298,12 @@ With Telegram set up you can send `/battery`, `/status`, `/screenshot`, `/lock` 
 
 ## Roadmap
 
+- [x] Plugins, tool calling, smart routing, read-only calendar and email
+- [x] Tests and continuous integration
 - [ ] Split the program into modules (voice, brain, orb, dashboard, hotkeys)
-- [ ] Installer / one-click setup
+- [ ] Real wake-word engine and echo cancellation
+- [ ] Tested one-click installer (`build_windows.bat` is experimental)
 - [ ] Automatic model download on first run
-- [ ] More skills and plugin support
 
 ## Credits and licence
 

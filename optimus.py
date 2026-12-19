@@ -360,6 +360,19 @@ MODES = {
     "study": ("Right now act like a patient tutor: explain step by step in "
               "simple words, give one quick example, and finish with a short "
               "check question. Up to five short sentences."),
+    "coding": ("Right now help like a senior engineer pairing with the user: "
+               "be precise and brief, name the exact function, command or "
+               "fix, and skip small talk."),
+    "gaming": ("Right now keep every answer to one or two short, punchy "
+               "sentences. The user is busy playing."),
+    "night": ("Right now speak softly and calmly in short sentences. It is "
+              "late, so keep it relaxed and simple."),
+    "terse": ("Right now be extremely brief: answer in as few words as "
+              "possible, one short sentence at most, no pleasantries."),
+    "playful": ("Right now be cheerful and playful: light jokes, upbeat "
+                "energy and a little fun, but still correct and helpful."),
+    "formal": ("Right now be formal and courteous, like a butler: complete "
+               "sentences, polite phrasing, no slang."),
 }
 ENROLL_PROMPTS = [
     "The quick brown fox jumps over the lazy dog.",
@@ -649,6 +662,18 @@ def first_sentences(text, count=2, limit=380):
 
 # ======================== subtitles on screen ========================
 deck_ref = {"hud": None}      # the Qt deck, once it is running
+STARTUP = {"tts": None, "stt": None}   # None = still loading, True/False = result
+
+
+def quit_all():
+    """Quit Optimus completely: the orb, the deck and the tray all go with it."""
+    try:
+        hud = deck_ref["hud"]
+        if hud is not None:
+            hud.shutdown()
+    except Exception:
+        pass
+    os._exit(0)
 
 
 sub_state = {"shown": False}
@@ -971,6 +996,10 @@ def _hex_mix(a, b, t):
 
 def theme_colors():
     """(first colour, second colour) of the theme you picked."""
+    if settings.get("sync_theme", True):          # follow the Command Deck colours
+        dt = settings.get("deck_theme")
+        if isinstance(dt, (list, tuple)) and len(dt) == 2:
+            return (str(dt[0]), str(dt[1]))
     name = settings.get("theme", DEFAULT_THEME)
     if name == "Custom":
         return (settings.get("custom_a", "#8b6fd0"),
@@ -983,6 +1012,28 @@ def theme_colors():
         b = _hex_mix(SPECTRUM[(i + 3) % n], SPECTRUM[(i + 4) % n], frac)
         return a, b
     return THEMES.get(name) or THEMES[DEFAULT_THEME]
+
+
+def orb_color(mode):
+    """The orb's colour for a mood: theme colours, or the mood colour you chose."""
+    pa, pb = theme_colors()
+    if mode == "muted":
+        return "#6b6b6b"
+    color = {"idle": pb, "listening": mix_color(pb, "#ffffff", 0.35),
+             "thinking": pa, "speaking": pa}.get(mode, pb)
+    return (settings.get("mode_colors") or {}).get(mode) or color
+
+
+ORB_CFG_DEFAULTS = {
+    "orb_opacity": 1.0, "logo_scale": 1.0, "logo_spin": 0.0, "orb_bob": 1.0,
+    "orbit_count": 3, "orbit_speed": 1.0, "spark_size": 1.0, "orbit_trail": 8,
+    "spark_shape": "dot", "orbit_paths": True, "wave_style": "both",
+    "wave_gain": 1.0, "ring_style": "rings", "particles": True,
+    "particle_style": "dust", "particle_density": 1.0}
+
+
+def orb_cfg():
+    return {k: settings.get(k, d) for k, d in ORB_CFG_DEFAULTS.items()}
 
 
 class OrbFX:
@@ -2732,8 +2783,12 @@ class ControlPanel:
         c = self.card(tabs["Colours"], "Colours", "Pick a palette, let it drift through "
                       "colours (Spectrum), or choose \"Custom\" and set both "
                       "yourself.")
+        self.switch(c, "Match the Command Deck colours", settings.get(
+            "sync_theme", True), lambda v: save_setting("sync_theme", bool(v))
+                    ).pack(anchor="w", pady=(0, 6))
         self.chips(c, list(THEMES), settings.get("theme", DEFAULT_THEME),
                    lambda v: (save_setting("theme", v),
+                              save_setting("sync_theme", False),
                               self.status.set("Suit colours: %s." % v),
                               self.rebuild_pointer()),
                    columns=4).pack(anchor="w")
@@ -3352,7 +3407,7 @@ class ControlPanel:
         row.pack(anchor="w")
         self.button(row, "Open the Optimus folder", lambda: self.open_path(
             BASE_DIR)).pack(side="left")
-        self.button(row, "Quit Optimus", lambda: os._exit(0),
+        self.button(row, "Quit Optimus", quit_all,
                     kind="red").pack(side="left", padx=8)
 
     def open_path(self, path):
@@ -4588,7 +4643,7 @@ def remove_shortcut(kind):
 
 
 # ======================== older copies and old shortcuts ========================
-APP_VERSION = "24"
+APP_VERSION = "29"
 
 
 def _is_optimus_script(path, cwd=None):
@@ -4705,7 +4760,7 @@ def already_running():
         kernel = ctypes.windll.kernel32
         kernel.CreateMutexW.restype = ctypes.c_void_p
         _instance_handle = kernel.CreateMutexW(
-            None, False, "Local\\OptimusAssistantSingleton24")
+            None, False, "Local\\OptimusAssistantSingleton29")
         if kernel.GetLastError() == 183:        # ERROR_ALREADY_EXISTS
             return True
     except Exception:
@@ -4882,18 +4937,34 @@ def overlay_loop():
             pick = name or settings.get("screen_fx", "Random")
             if pick == "Off":
                 return
-            if pick not in SCREEN_FX:
+            if pick == "Diagnostics" and not (orb_pub["ready"] and hud.sub_ready()):
+                pick = "Converge"        # the old window cannot draw the scan
+            if pick != "Diagnostics" and pick not in SCREEN_FX:
                 pick = random.choice(SCREEN_FX)
             if orb_pub["ready"] and hud.sub_ready():
                 pa, pb = theme_colors()
-                hud.send({"t": "intro", "name": pick, "a": pa, "b": pb,
-                          "logo": current_logo_path()})
+                msg = {"t": "intro", "name": pick, "a": pa, "b": pb,
+                       "logo": current_logo_path()}
+                if pick == "Diagnostics":
+                    try:
+                        msg["rows"] = diag_rows()
+                    except Exception:
+                        log_problem("the start-up scan")
+                        msg["name"], msg["rows"] = "Converge", []
+                hud.send(msg)
+                if pick == "Diagnostics" and msg.get("rows"):
+                    diag_follow(hud, msg["rows"])
             else:
                 screen_fx.play(pick)
 
         def startup_intro(tries=0):
+            scene = settings.get("startup_scene", "Diagnostics")
             if orb_pub["ready"] and hud.sub_ready():
-                play_intro(None)
+                if scene == "Diagnostics" and STARTUP["tts"] is None \
+                        and tries < 60:
+                    root.after(400, startup_intro, tries + 1)   # let the voice load
+                    return
+                play_intro("Diagnostics" if scene == "Diagnostics" else None)
             elif tries < 30 and not hud.use_fb:
                 root.after(400, startup_intro, tries + 1)
             else:
@@ -4949,8 +5020,7 @@ def overlay_loop():
             menu.add_cascade(label="Orb style", menu=styles)
             menu.add_command(label="Reset orb position", command=reset_pos)
             menu.add_separator()
-            menu.add_command(label="Quit Optimus",
-                             command=lambda: os._exit(0))
+            menu.add_command(label="Quit Optimus", command=quit_all)
             try:
                 root.focus_force()
                 menu.tk_popup(e.x_root, e.y_root)
@@ -5794,6 +5864,7 @@ class SpeechPlayer:
         if self.rate and rate != self.rate:
             self.idle.wait(20)
         self.open(rate)
+        lat_first_sound()
         data = np.ascontiguousarray(samples, dtype=np.float32).reshape(-1)
         with self.lock:
             self.clips.append([data, 0])
@@ -5824,6 +5895,64 @@ class SpeechPlayer:
 
 
 player = SpeechPlayer()
+
+lat = {"t0": None, "stt": None}
+LATENCY_FILE = os.path.join(BASE_DIR, "latency_log.csv")
+
+
+def lat_first_sound():
+    """Called when the first audio of a spoken reply is queued."""
+    t0 = lat["t0"]
+    if t0 is None:
+        return
+    lat["t0"] = None
+    try:
+        total = time.time() - t0
+        new = not os.path.exists(LATENCY_FILE)
+        with open(LATENCY_FILE, "a", encoding="utf-8") as f:
+            if new:
+                f.write("time,speech_to_text_s,mic_to_first_word_s,"
+                        "gpu_voice\n")
+            f.write("%s,%.2f,%.2f,%s\n" % (
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                lat["stt"] or 0.0, total,
+                "yes" if "CUDAExecutionProvider" in str(
+                    settings.get("voice_api", "")) else "no"))
+    except Exception:
+        pass
+
+
+def latency_report():
+    import statistics
+    if not os.path.exists(LATENCY_FILE):
+        print("No timings yet. Talk to Optimus a few times, then run this again.")
+        return
+    rows = []
+    with open(LATENCY_FILE, encoding="utf-8") as f:
+        next(f, None)
+        for line in f:
+            p = line.strip().split(",")
+            if len(p) >= 3:
+                try:
+                    rows.append((float(p[1]), float(p[2])))
+                except ValueError:
+                    pass
+    if not rows:
+        print("The timing file is empty.")
+        return
+    def pct(vals, q):
+        vals = sorted(vals)
+        return vals[min(len(vals) - 1, int(round(q * (len(vals) - 1))))]
+    stt = [r[0] for r in rows]
+    tot = [r[1] for r in rows]
+    print("")
+    print("Latency over %d replies (seconds)" % len(rows))
+    print("-" * 52)
+    print("%-26s %8s %8s %8s" % ("", "median", "p90", "best"))
+    print("%-26s %8.2f %8.2f %8.2f" % ("speech -> text", statistics.median(stt), pct(stt, 0.9), min(stt)))
+    print("%-26s %8.2f %8.2f %8.2f" % ("mic -> first word", statistics.median(tot), pct(tot, 0.9), min(tot)))
+    print("")
+    print("Paste the 'mic -> first word' line into the README latency table.")
 
 
 def play_worker():
@@ -6024,6 +6153,128 @@ def mic_check():
     else:
         advice = "I hear you loud and clear."
     return "I'm listening through %s. %s" % (name, advice)
+
+
+# ======================== start-up diagnostic ========================
+def _diag_gpu():
+    exe = nvidia_exe()
+    if exe:
+        text = hidden_run([exe, "--query-gpu=name", "--format=csv,noheader"], 6)
+        names = [n.strip() for n in (text or "").splitlines() if n.strip()]
+        if names:
+            return names[0]
+    names = read_gpu_names()
+    return names[-1] if names else ""
+
+
+def _diag_online():
+    for host in (("1.1.1.1", 443), ("8.8.8.8", 53)):
+        try:
+            socket.create_connection(host, 2.0).close()
+            return True
+        except Exception:
+            continue
+    return False
+
+
+def diag_rows():
+    """First, instant readings for the start-up scan (slow ones say 'loading')."""
+    rows = []
+
+    def add(key, name, detail, status, wait=5.5):
+        rows.append({"key": key, "name": name, "detail": detail,
+                     "status": status, "wait": wait})
+    try:
+        load = psutil.cpu_percent(interval=0.12)
+        add("cpu", "Processor", "%d cores  \u00b7  %d%% load" % (
+            psutil.cpu_count(logical=True) or 0, round(load)),
+            "warn" if load > 92 else "ok")
+    except Exception:
+        add("cpu", "Processor", "Not readable", "warn")
+    try:
+        vm = psutil.virtual_memory()
+        add("ram", "Memory", "%.1f of %.1f GB used" % (
+            vm.used / 1024 ** 3, vm.total / 1024 ** 3),
+            "warn" if vm.percent > 93 else "ok")
+    except Exception:
+        add("ram", "Memory", "Not readable", "warn")
+    add("gpu", "Graphics", "", "loading", 8.0)
+    try:
+        free = shutil.disk_usage(BASE_DIR).free / 1024 ** 3
+        add("disk", "Storage", "%.0f GB free" % free, "warn" if free < 3 else "ok")
+    except Exception:
+        add("disk", "Storage", "Not readable", "warn")
+    add("net", "Network", "", "loading", 6.0)
+    try:
+        sd.query_devices(kind="input")
+        sd.query_devices(kind="output")
+        add("audio", "Audio", "Microphone and speakers ready", "ok")
+    except Exception as error:
+        text = str(error).lower()
+        add("audio", "Audio", "No microphone found" if "input" in text
+            else "Audio device problem", "warn")
+    add("voice", "Voice engine", "", "loading", 25.0)
+    add("brain", "Brain", "", "loading", 10.0)
+    return rows
+
+
+def diag_follow(hud, rows):
+    """Finish the slow checks in the background and tell the scan about each."""
+    def push(key, status, detail):
+        hud.send({"t": "intro_status", "rows": {
+            key: {"status": status, "detail": detail}}})
+
+    def gpu():
+        try:
+            name = _diag_gpu()
+            push("gpu", "ok", name[:34] if name else "Integrated graphics")
+        except Exception:
+            push("gpu", "ok", "Integrated graphics")
+
+    def net():
+        try:
+            up = _diag_online()
+        except Exception:
+            up = False
+        push("net", "ok" if up else "warn",
+             "Online" if up else "Offline  \u2014  local mode")
+
+    def voice():
+        end = time.time() + 60
+        while time.time() < end:
+            if STARTUP["tts"] is not None and STARTUP["stt"] is not None:
+                break
+            time.sleep(0.25)
+        tts, stt = STARTUP["tts"], STARTUP["stt"]
+        if tts and stt:
+            push("voice", "ok", "Kokoro  \u00b7  Whisper")
+        elif stt:
+            push("voice", "warn", "Basic voice  \u00b7  Whisper")
+        else:
+            push("voice", "warn", "Speech engine not ready")
+
+    def brain():
+        try:
+            has_key = bool((key_text() or "").strip())
+        except Exception:
+            has_key = False
+        local = False
+        for _ in range(8):
+            local = ollama_up()
+            if local:
+                break
+            time.sleep(1.0)
+        if has_key and local:
+            push("brain", "ok", "Claude  \u00b7  local model")
+        elif has_key:
+            push("brain", "ok", "Claude online")
+        elif local:
+            push("brain", "ok", "Local model ready")
+        else:
+            push("brain", "warn", "No model available")
+
+    for fn in (gpu, net, voice, brain):
+        threading.Thread(target=fn, daemon=True).start()
 
 
 # ======================== keeping the offline brain alive ========================
@@ -7855,6 +8106,9 @@ def memory_context(question=""):
         ranked = sorted(facts, key=lambda x: (
             len(q_words & _keywords(x["f"])) * 3 + x["t"] / 1e9),
             reverse=True)
+        best = [facts[r] for k, r in memory_rank(question)
+                if k == "fact" and r < len(facts)]
+        ranked = best + [x for x in ranked if x not in best]
         for fact in ranked:
             line = "%s (%s)" % (fact["f"], datetime.fromtimestamp(
                 fact["t"]).strftime("%d %b"))
@@ -7884,6 +8138,9 @@ def memory_context(question=""):
                     score = len(q_words & _keywords(x["u"] + " " + x["a"]))
                     if score >= 2 or (score == 1 and len(q_words) <= 2):
                         scored.append((score, x["t"], x))
+                for k, r in memory_rank(question):
+                    if k == "turn" and r < len(turns) and turns[r] in older[:-3]:
+                        scored.append((3, turns[r]["t"], turns[r]))
                 scored.sort(key=lambda s: (s[0], s[1]), reverse=True)
                 for _, _, x in scored[:3]:
                     if x not in chosen:
@@ -8624,6 +8881,19 @@ def tg_send_photo(token, chat_id, path):
     urllib.request.urlopen(request, timeout=40).read()
 
 
+tg_guard = {"fails": 0, "locked_until": 0.0, "last_stranger": 0.0}
+TG_AUDIT_FILE = os.path.join(BASE_DIR, "telegram_audit.log")
+
+
+def tg_audit(what, chat_id):
+    try:
+        with open(TG_AUDIT_FILE, "a", encoding="utf-8") as f:
+            f.write("%s  chat %s  %s\n" % (
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S"), chat_id, what))
+    except Exception:
+        pass
+
+
 def tg_handle(token, message):
     chat_id = message.get("chat", {}).get("id")
     text = (message.get("text") or "").strip()
@@ -8631,20 +8901,39 @@ def tg_handle(token, message):
         return
     owner = settings.get("tg_owner")
     if owner is None:
-        secret = read_text(TELEGRAM_SECRET_FILE)
+        secret = secret_get("telegram_secret", TELEGRAM_SECRET_FILE)
         parts = text.split(None, 1)
+        now = time.time()
+        if now < tg_guard["locked_until"]:
+            return                               # too many wrong secrets
         if (secret and len(parts) == 2 and parts[0] == "/pair"
                 and parts[1].strip() == secret):
+            tg_guard["fails"] = 0
             save_setting("tg_owner", chat_id)
+            tg_audit("paired", chat_id)
             tg_send(token, chat_id, "Paired. Send /help to see what I can do.")
+        elif parts and parts[0] == "/pair":
+            tg_guard["fails"] += 1
+            tg_audit("wrong pairing secret", chat_id)
+            if tg_guard["fails"] >= 5:
+                tg_guard["locked_until"] = now + 900
+                tg_guard["fails"] = 0
         return
     if chat_id != owner:
+        if time.time() - tg_guard["last_stranger"] > 600:
+            tg_guard["last_stranger"] = time.time()
+            tg_audit("ignored a message from an unknown chat", chat_id)
         return
     cmd, _, arg = text.partition(" ")
     cmd = cmd.lower().split("@")[0]
+    if cmd != "/start":
+        tg_audit(cmd, chat_id)
     if cmd in ("/help", "/start"):
         tg_send(token, chat_id, "/battery /status /screenshot /lock /say "
-                "<text> /shutdown (then /confirm) /cancel")
+                "<text> /shutdown (then /confirm) /cancel /unpair")
+    elif cmd == "/unpair":
+        save_setting("tg_owner", None)
+        tg_send(token, chat_id, "Unpaired. Pair again with /pair <secret>.")
     elif cmd == "/battery":
         tg_send(token, chat_id, battery_status())
     elif cmd == "/status":
@@ -8659,7 +8948,7 @@ def tg_handle(token, message):
             print("Telegram screenshot failed:", error)
             tg_send(token, chat_id, "I couldn't send the screenshot.")
     elif cmd == "/say" and arg.strip():
-        say(arg.strip())
+        say(arg.strip()[:300])
         tg_send(token, chat_id, "Said it.")
     elif cmd == "/shutdown":
         pending_remote["until"] = time.time() + 30
@@ -8680,7 +8969,7 @@ def tg_handle(token, message):
 
 
 def telegram_loop():
-    token = read_text(TELEGRAM_TOKEN_FILE)
+    token = secret_get("telegram_token", TELEGRAM_TOKEN_FILE)
     if not token:
         return
     print("Telegram control is on")
@@ -8734,6 +9023,733 @@ def battery_loop():
 
 
 # ======================== command routing ========================
+
+# ======================== work profiles, briefing, nudges ========================
+WORK_PROFILES = {
+    "study": {"theme": "Arctic", "voice_style": "sage", "mode": "study",
+              "nudges": True, "break_minutes": 50},
+    "coding": {"theme": "Emerald", "voice_style": "cadet", "mode": "coding",
+               "nudges": True, "break_minutes": 90},
+    "gaming": {"theme": "Ember", "voice_style": "nova", "mode": "gaming",
+               "nudges": False, "briefing_auto": False},
+    "night": {"theme": "Midnight Silver", "voice_style": "sage",
+              "mode": "night", "nudges": False, "briefing_auto": False},
+}
+PROFILE_KEYS = ("theme", "voice_style", "mode", "nudges", "break_minutes",
+                "briefing_auto")
+
+
+def apply_work_profile(name):
+    """Switch theme, voice, brain style and proactive skills together."""
+    name = (name or "normal").lower()
+    current = settings.get("profile", "normal")
+    if name == "normal":
+        before = settings.get("profile_before") or {}
+        for key in PROFILE_KEYS:
+            if key in before:
+                save_setting(key, before[key])
+        save_setting("profile_before", {})
+    elif name in WORK_PROFILES:
+        if current == "normal" or not settings.get("profile_before"):
+            save_setting("profile_before", {k: settings.get(k)
+                                            for k in PROFILE_KEYS
+                                            if k in settings})
+        for key, value in WORK_PROFILES[name].items():
+            save_setting(key, value)
+    else:
+        return None
+    save_setting("profile", name)
+    orb_state["demo_until"] = time.time() + 2.0
+    return name
+
+
+def profile_command(t, words):
+    m = re.search(r"\b(study|studying|coding|gaming|game|night|normal)\s+"
+                  r"(?:mode|profile)\b", t)
+    leave = re.search(r"\b(?:leave|exit|stop|end|quit|turn off|switch off)\b",
+                      t)
+    if not m:
+        if re.search(r"\b(?:i m going to|time to) (?:study|code|game|sleep)\b", t):
+            m2 = re.search(r"(study|code|game|sleep)", t)
+            m = type("M", (), {"group": lambda self, i, v=m2.group(1): {
+                "study": "study", "code": "coding", "game": "gaming",
+                "sleep": "night"}[v]})()
+        else:
+            return None
+    name = {"studying": "study", "game": "gaming"}.get(m.group(1), m.group(1))
+    if leave and name != "normal":
+        name = "normal"
+    done = apply_work_profile(name)
+    if done is None:
+        return None
+    return {"study": "Study mode on. Calm theme, patient tutor, and a break "
+                     "reminder every fifty minutes.",
+            "coding": "Coding mode on. Short, precise answers, and I'll nudge "
+                      "you to rest your eyes every ninety minutes.",
+            "gaming": "Gaming mode on. Quick answers, and no interruptions.",
+            "night": "Night mode on. Soft theme, calm voice, no interruptions.",
+            "normal": "Back to normal mode."}[done]
+
+
+def morning_briefing():
+    now = datetime.now()
+    parts = ["Here is your briefing, %s. It's %s on %s."
+             % (USER_NAME, now.strftime("%I:%M %p").lstrip("0"),
+                now.strftime("%A, %B %d").replace(" 0", " "))]
+    try:
+        w = weather_report("", False)
+        for line in (w if isinstance(w, list) else [w]):
+            if line and not str(line).startswith(("I can't", "I couldn't")):
+                parts.append(str(line))
+    except Exception as error:
+        print("Briefing weather skipped:", error)
+    try:
+        items = [str(i) for i in load_json(TODO_FILE, [])]
+        if items:
+            head = ", ".join(items[:3])
+            more = (" and %d more" % (len(items) - 3)) if len(items) > 3 else ""
+            parts.append("You have %d thing%s on your to-do list: %s%s."
+                         % (len(items), "" if len(items) == 1 else "s",
+                            head, more))
+        else:
+            parts.append("Your to-do list is empty.")
+    except Exception:
+        pass
+    try:
+        with alarm_lock:
+            has_alarms = bool(alarms)
+        if has_alarms:
+            parts.append(describe_alarms())
+    except Exception:
+        pass
+    try:
+        if calendar_url():
+            line = calendar_summary("today")
+            if not line.startswith(("I couldn't", "Your calendar isn't")):
+                parts.append(line)
+    except Exception:
+        pass
+    parts.append("That's everything. Have a great day.")
+    return parts
+
+
+def briefing_command(t, words):
+    if any(p in t for p in ("morning briefing", "daily briefing",
+                            "brief me", "give me my briefing",
+                            "my briefing", "daily brief")):
+        return morning_briefing()
+    return None
+
+
+def briefing_loop():
+    time.sleep(25)              # let the greeting and the ears finish first
+    while True:
+        try:
+            today = datetime.now().strftime("%Y-%m-%d")
+            hour = datetime.now().hour
+            if (settings.get("briefing_auto", True) and 5 <= hour < 12
+                    and settings.get("briefing_date") != today
+                    and settings.get("profile", "normal")
+                    not in ("gaming", "night")):
+                save_setting("briefing_date", today)
+                announce_queue.put(" ".join(morning_briefing()))
+        except Exception as error:
+            print("Briefing skipped:", error)
+        time.sleep(300)
+
+
+def idle_seconds():
+    class LASTINPUTINFO(ctypes.Structure):
+        _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+    info = LASTINPUTINFO()
+    info.cbSize = ctypes.sizeof(info)
+    if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+        return 0.0
+    return ((ctypes.windll.kernel32.GetTickCount() - info.dwTime)
+            & 0xFFFFFFFF) / 1000.0
+
+
+def nudge_loop():
+    """A gentle break reminder after a long stretch at the laptop."""
+    streak = 0.0
+    while True:
+        time.sleep(30)
+        try:
+            idle = idle_seconds()
+            if idle < 180:
+                streak += 30
+            elif idle > 300:
+                streak = 0.0
+            limit = float(settings.get("break_minutes", 90)) * 60
+            if (streak >= limit and settings.get("nudges", True)
+                    and settings.get("profile", "normal") not in
+                    ("gaming", "night")
+                    and not state["muted"] and not player.busy()):
+                app = ""
+                try:
+                    app = (usage.state.get("app") or "") if usage else ""
+                except Exception:
+                    pass
+                app = app.replace(".exe", "").replace(".EXE", "")
+                hours = streak / 3600.0
+                span = ("%d minutes" % round(streak / 60) if hours < 1.5
+                        else "%.1f hours" % hours)
+                where = (" in %s" % app) if app and app.lower() not in (
+                    "explorer", "searchhost") else ""
+                announce_queue.put(
+                    "%s, you've been working for %s%s. Stretch, drink some "
+                    "water and rest your eyes for a few minutes."
+                    % (USER_NAME, span, where))
+                streak = 0.0
+        except Exception:
+            pass
+
+
+
+def persona_command(t, words):
+    m = re.search(r"\b(?:be|go|switch to|talk|speak)\s+(?:more\s+)?"
+                  r"(terse|brief|playful|formal|normal|serious|friendly|"
+                  r"sarcastic|polite)\b", t)
+    if not m:
+        return None
+    name = {"brief": "terse", "polite": "formal"}.get(m.group(1), m.group(1))
+    save_setting("mode", name)
+    return {"terse": "Understood. Short and sweet.",
+            "playful": "Alright, let's have some fun!",
+            "formal": "Very good. I shall be formal.",
+            "normal": "Back to my normal self.",
+            "serious": "Serious it is.",
+            "friendly": "Friendly mode on.",
+            "sarcastic": "Oh, you want sarcasm? Brace yourself."}[name]
+
+
+
+def memory_cli(args):
+    """--memory            list what Optimus remembers about you
+       --memory delete N   forget item N
+       --memory add TEXT   remember something"""
+    load_settings()
+    facts = load_facts()
+    if args and args[0] == "delete" and len(args) > 1 and args[1].isdigit():
+        i = int(args[1]) - 1
+        if 0 <= i < len(facts):
+            gone = facts.pop(i)
+            _atomic_save(FACTS_FILE, facts)
+            print("Forgot:", gone["f"])
+        else:
+            print("There is no item", args[1])
+        return
+    if args and args[0] == "add" and len(args) > 1:
+        facts.append({"f": " ".join(args[1:]), "t": time.time()})
+        _atomic_save(FACTS_FILE, facts)
+        print("Remembered.")
+        return
+    print("")
+    print("Optimus remembers %d thing(s) about you:" % len(facts))
+    for n, x in enumerate(facts, 1):
+        print("%3d. %s   (%s)" % (n, x["f"], datetime.fromtimestamp(
+            x["t"]).strftime("%d %b %Y")))
+    print("")
+    print("Forget one:  python optimus.py --memory delete 3")
+    print('Add one:     python optimus.py --memory add "my exam is on 5 January"')
+
+
+from datetime import timedelta, timezone
+
+# ======================== plugins, tools, memory index, calendar, email ========================
+PLUGIN_DIR = os.path.join(BASE_DIR, "plugins")
+plugins = []          # loaded plugin modules
+ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
+
+
+def load_plugins():
+    """Every plugins/*.py with a handle(text, words) function becomes a skill."""
+    plugins.clear()
+    if not os.path.isdir(PLUGIN_DIR):
+        return
+    import importlib.util
+    for name in sorted(os.listdir(PLUGIN_DIR)):
+        if not name.endswith(".py") or name.startswith("_"):
+            continue
+        path = os.path.join(PLUGIN_DIR, name)
+        try:
+            spec = importlib.util.spec_from_file_location("optimus_plugin_" + name[:-3], path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            if not callable(getattr(mod, "handle", None)) and not getattr(mod, "TOOLS", None):
+                print("Plugin %s has no handle() or TOOLS, skipped." % name)
+                continue
+            plugins.append(mod)
+            print("Plugin loaded:", getattr(mod, "NAME", name[:-3]))
+        except Exception as error:
+            print("Plugin %s failed to load: %s" % (name, error))
+
+
+def plugin_command(t, words):
+    for mod in plugins:
+        fn = getattr(mod, "handle", None)
+        if not callable(fn):
+            continue
+        try:
+            reply = fn(t, words)
+        except Exception as error:
+            print("Plugin %s error: %s" % (getattr(mod, "NAME", "?"), error))
+            continue
+        if reply:
+            return reply
+    return None
+
+
+# ---------- tools the online brain may call (read-only or low risk) ----------
+def tool_get_time(args):
+    return datetime.now().strftime("%A, %d %B %Y, %I:%M %p")
+
+
+def tool_get_weather(args):
+    out = weather_report((args.get("city") or "").strip(), bool(args.get("tomorrow")))
+    return " ".join(out) if isinstance(out, list) else str(out)
+
+
+def tool_read_todo(args):
+    items = [str(i) for i in load_json(TODO_FILE, [])]
+    return "; ".join(items) if items else "The to-do list is empty."
+
+
+def tool_add_todo(args):
+    item = str(args.get("item", "")).strip()[:200]
+    if not item:
+        return "No item given."
+    items = load_json(TODO_FILE, [])
+    items.append(item)
+    save_json(TODO_FILE, items)
+    return "Added. %d item(s) on the list." % len(items)
+
+
+def tool_set_timer(args):
+    minutes = float(args.get("minutes", 0))
+    if not 0 < minutes <= 24 * 60:
+        return "Minutes must be between 0 and 1440."
+    label = str(args.get("label", "")).strip()[:60]
+    add_alarm(time.time() + minutes * 60, "timer",
+              "%s, your %s timer is up." % (USER_NAME, label or "%g minute" % minutes), label)
+    return "Timer set for %g minutes." % minutes
+
+
+def tool_remember(args):
+    fact = str(args.get("fact", "")).strip()[:300]
+    if not fact:
+        return "Nothing to remember."
+    with mem_lock:
+        facts = load_facts()
+        facts.append({"f": fact, "t": time.time()})
+        _atomic_save(FACTS_FILE, facts)
+    return "Remembered."
+
+
+def tool_calendar(args):
+    return calendar_summary(str(args.get("day", "today")))
+
+
+def tool_email(args):
+    return email_summary()
+
+
+CORE_TOOLS = [
+    {"name": "get_time", "description": "Current local date and time.",
+     "input_schema": {"type": "object", "properties": {}}, "run": tool_get_time},
+    {"name": "get_weather", "description": "Weather report for the user's city or a named city.",
+     "input_schema": {"type": "object", "properties": {
+         "city": {"type": "string"}, "tomorrow": {"type": "boolean"}}}, "run": tool_get_weather},
+    {"name": "read_todo", "description": "Read the user's to-do list.",
+     "input_schema": {"type": "object", "properties": {}}, "run": tool_read_todo},
+    {"name": "add_todo", "description": "Add one item to the user's to-do list.",
+     "input_schema": {"type": "object", "properties": {"item": {"type": "string"}},
+                      "required": ["item"]}, "run": tool_add_todo},
+    {"name": "set_timer", "description": "Start a countdown timer that speaks when it ends.",
+     "input_schema": {"type": "object", "properties": {
+         "minutes": {"type": "number"}, "label": {"type": "string"}},
+         "required": ["minutes"]}, "run": tool_set_timer},
+    {"name": "remember", "description": "Save a lasting fact the user told you (their plans, preferences, deadlines).",
+     "input_schema": {"type": "object", "properties": {"fact": {"type": "string"}},
+                      "required": ["fact"]}, "run": tool_remember},
+    {"name": "calendar", "description": "The user's calendar events for 'today', 'tomorrow' or 'week'. Read-only.",
+     "input_schema": {"type": "object", "properties": {"day": {"type": "string"}}},
+     "run": tool_calendar},
+    {"name": "unread_email", "description": "Count and list the newest unread emails. Read-only.",
+     "input_schema": {"type": "object", "properties": {}}, "run": tool_email},
+]
+
+
+def all_tools():
+    tools = list(CORE_TOOLS)
+    for mod in plugins:
+        for tool in getattr(mod, "TOOLS", None) or []:
+            if tool.get("name") and callable(tool.get("run")):
+                tools.append(tool)
+    return tools
+
+
+def run_tool(name, args):
+    for tool in all_tools():
+        if tool["name"] == name:
+            try:
+                return str(tool["run"](args or {}))[:1500]
+            except Exception as error:
+                return "That tool failed: %s" % error
+    return "Unknown tool."
+
+
+def stream_with_tools(payload, search=False, rounds=3):
+    """Like stream_anthropic, but Claude may call the tools above."""
+    tools = all_tools()
+    payload = dict(payload)
+    payload["tools"] = [{"name": t["name"], "description": t["description"],
+                         "input_schema": t["input_schema"]} for t in tools]
+    if search:
+        payload["tools"].append({"type": "web_search_20250305",
+                                 "name": "web_search", "max_uses": 2})
+    messages = list(payload["messages"])
+    for _ in range(rounds):
+        payload["messages"] = messages
+        request = urllib.request.Request(
+            ANTHROPIC_URL, data=json.dumps(payload).encode("utf-8"),
+            headers={"x-api-key": key_text(), "anthropic-version": "2023-06-01",
+                     "content-type": "application/json"})
+        blocks, current, stop = [], None, None
+        with urllib.request.urlopen(request, timeout=60) as response:
+            for raw in response:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                try:
+                    data = json.loads(line[5:].strip())
+                except ValueError:
+                    continue
+                kind = data.get("type")
+                if kind == "content_block_start":
+                    cb = data.get("content_block", {})
+                    current = {"type": cb.get("type"), "id": cb.get("id"),
+                               "name": cb.get("name"), "json": "", "text": ""}
+                elif kind == "content_block_delta" and current is not None:
+                    d = data.get("delta", {})
+                    if d.get("type") == "text_delta":
+                        current["text"] += d.get("text", "")
+                        yield d.get("text", "")
+                    elif d.get("type") == "input_json_delta":
+                        current["json"] += d.get("partial_json", "")
+                elif kind == "content_block_stop" and current is not None:
+                    blocks.append(current)
+                    current = None
+                elif kind == "message_delta":
+                    stop = data.get("delta", {}).get("stop_reason") or stop
+                elif kind == "error":
+                    raise RuntimeError(str(data.get("error")))
+        calls = [b for b in blocks if b["type"] == "tool_use"]
+        if stop != "tool_use" or not calls:
+            return
+        content = []
+        for b in blocks:
+            if b["type"] == "text" and b["text"]:
+                content.append({"type": "text", "text": b["text"]})
+            elif b["type"] == "tool_use":
+                try:
+                    args = json.loads(b["json"] or "{}")
+                except ValueError:
+                    args = {}
+                content.append({"type": "tool_use", "id": b["id"],
+                                "name": b["name"], "input": args})
+        results = [{"type": "tool_result", "tool_use_id": c["id"],
+                    "content": run_tool(c["name"], c.get("input"))}
+                   for c in content if c["type"] == "tool_use"]
+        messages = messages + [{"role": "assistant", "content": content},
+                               {"role": "user", "content": results}]
+        yield " "
+
+
+# ---------- memory index (SQLite FTS5 over facts and old chats) ----------
+mem_index = {"db": None, "sig": None}
+
+
+def _fts_query(question):
+    words = sorted(_keywords(question))[:12]
+    return " OR ".join('"%s"' % w for w in words)
+
+
+def memory_rank(question, limit=8):
+    """Best-matching facts and chat turns by BM25. Returns [] if unavailable."""
+    q = _fts_query(question)
+    if not q:
+        return []
+    try:
+        import sqlite3
+        facts, turns = load_facts(), load_turns()
+        sig = (len(facts), facts[-1]["t"] if facts else 0,
+               len(turns), turns[-1]["t"] if turns else 0)
+        if mem_index["sig"] != sig:
+            db = sqlite3.connect(":memory:", check_same_thread=False)
+            db.execute("CREATE VIRTUAL TABLE m USING fts5(body, kind UNINDEXED, ref UNINDEXED)")
+            db.executemany("INSERT INTO m VALUES (?,?,?)",
+                           [(x["f"], "fact", i) for i, x in enumerate(facts)])
+            db.executemany("INSERT INTO m VALUES (?,?,?)",
+                           [(x["u"] + " " + x["a"], "turn", i) for i, x in enumerate(turns)])
+            mem_index["db"], mem_index["sig"] = db, sig
+        rows = mem_index["db"].execute(
+            "SELECT kind, ref FROM m WHERE m MATCH ? ORDER BY bm25(m) LIMIT ?",
+            (q, limit)).fetchall()
+        return [(k, int(r)) for k, r in rows]
+    except Exception as error:
+        print("Memory index skipped:", error)
+        return []
+
+
+def brain_once(system, prompt, max_tokens=200):
+    """A short non-streamed answer from whichever brain is available."""
+    collected = []
+    messages = [{"role": "user", "content": prompt}]
+    if online_ready():
+        payload = {"model": settings.get("online_model") or ONLINE_MODEL,
+                   "max_tokens": max_tokens, "stream": True,
+                   "system": system, "messages": messages}
+        for piece in stream_anthropic(payload, False):
+            collected.append(piece)
+    else:
+        for piece in local_chunks(system, messages):
+            collected.append(piece)
+    return "".join(collected).strip()
+
+
+def summarise_old_turns():
+    """Condense chats older than 3 days into one memory line per day."""
+    done = set(settings.get("summarised_days") or [])
+    cutoff = datetime.now().date() - timedelta(days=3)
+    days = {}
+    for x in load_turns():
+        d = datetime.fromtimestamp(x["t"]).date()
+        if d <= cutoff and d.isoformat() not in done:
+            days.setdefault(d, []).append(x)
+    for d, items in sorted(days.items())[:2]:      # a couple of days per round
+        if len(items) < 4:
+            done.add(d.isoformat())
+            continue
+        text = "\n".join("User: %s\nYou: %s" % (x["u"][:150], x["a"][:100])
+                         for x in items[-14:])
+        summary = brain_once(
+            "You write short memory notes about a user's day from a chat log.",
+            "Write at most two short sentences that capture what the user "
+            "worked on, asked about, planned or decided. No greeting.\n\n" + text)
+        if summary:
+            with mem_lock:
+                facts = load_facts()
+                facts.append({"f": "On %s: %s" % (d.strftime("%d %b"), summary[:300]),
+                              "t": items[0]["t"], "s": 1})
+                _atomic_save(FACTS_FILE, facts)
+            done.add(d.isoformat())
+    save_setting("summarised_days", sorted(done)[-400:])
+
+
+def summary_loop():
+    time.sleep(90)
+    while True:
+        try:
+            if settings.get("summaries", True):
+                summarise_old_turns()
+        except Exception as error:
+            print("Chat summary skipped:", error)
+        time.sleep(6 * 3600)
+
+
+# ---------- calendar (read-only, from a private iCal link) ----------
+def calendar_url():
+    return secret_get("calendar_ics") or settings.get("calendar_ics") or ""
+
+
+def _ics_unfold(text):
+    out = []
+    for line in text.replace("\r\n", "\n").split("\n"):
+        if line[:1] in (" ", "\t") and out:
+            out[-1] += line[1:]
+        else:
+            out.append(line)
+    return out
+
+
+def _ics_when(value, params):
+    """An iCal date or date-time as (local datetime, all_day)."""
+    value = value.strip()
+    if "VALUE=DATE" in params or len(value) == 8:
+        return datetime.strptime(value[:8], "%Y%m%d"), True
+    if value.endswith("Z"):
+        dt = datetime.strptime(value, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+        return dt.astimezone().replace(tzinfo=None), False
+    dt = datetime.strptime(value[:15], "%Y%m%dT%H%M%S")
+    m = re.search(r"TZID=([^;:]+)", params)
+    if m:
+        try:
+            from zoneinfo import ZoneInfo
+            return dt.replace(tzinfo=ZoneInfo(m.group(1))).astimezone().replace(tzinfo=None), False
+        except Exception:
+            pass
+    return dt, False
+
+
+def parse_ics(text, start, end):
+    """Events between start and end (naive local datetimes), sorted."""
+    events, cur = [], None
+    for line in _ics_unfold(text):
+        if line == "BEGIN:VEVENT":
+            cur = {}
+        elif line == "END:VEVENT" and cur is not None:
+            try:
+                if "DTSTART" in cur:
+                    dt, allday = _ics_when(cur["DTSTART"][1], cur["DTSTART"][0])
+                    title = (cur.get("SUMMARY", ("", "Event"))[1]
+                             .replace("\\,", ",").replace("\\;", ";"))
+                    rule = cur.get("RRULE", ("", ""))[1]
+                    for when in _ics_occurrences(dt, rule, start, end):
+                        events.append((when, allday, title))
+            except Exception:
+                pass
+            cur = None
+        elif cur is not None and ":" in line:
+            key, _, value = line.partition(":")
+            name, _, params = key.partition(";")
+            cur[name.upper()] = (params, value)
+    events.sort(key=lambda e: e[0])
+    return events
+
+
+def _ics_occurrences(dt, rule, start, end):
+    if not rule:
+        return [dt] if start <= dt < end else []
+    parts = dict(p.split("=", 1) for p in rule.split(";") if "=" in p)
+    freq = parts.get("FREQ")
+    until = None
+    if parts.get("UNTIL"):
+        try:
+            until = _ics_when(parts["UNTIL"], "")[0]
+        except Exception:
+            until = None
+    days = {"MO": 0, "TU": 1, "WE": 2, "TH": 3, "FR": 4, "SA": 5, "SU": 6}
+    byday = [days[d[-2:]] for d in parts.get("BYDAY", "").split(",") if d[-2:] in days]
+    out, day = [], start.replace(hour=0, minute=0, second=0, microsecond=0)
+    while day < end:
+        when = day.replace(hour=dt.hour, minute=dt.minute)
+        ok = (when >= dt and (until is None or when <= until))
+        if ok and freq == "DAILY":
+            out.append(when)
+        elif ok and freq == "WEEKLY" and (day.weekday() in byday or (not byday and day.weekday() == dt.weekday())):
+            out.append(when)
+        day += timedelta(days=1)
+    return out
+
+
+def calendar_events(day_word):
+    url = calendar_url()
+    if not url:
+        return None
+    now = datetime.now()
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    word = (day_word or "today").lower()
+    if "tomorrow" in word:
+        start, end = today + timedelta(days=1), today + timedelta(days=2)
+    elif "week" in word:
+        start, end = now, today + timedelta(days=7)
+    else:
+        start, end = today, today + timedelta(days=1)
+    return parse_ics(http_get(url, timeout=15), start, end), word
+
+
+def calendar_summary(day_word="today"):
+    try:
+        got = calendar_events(day_word)
+    except Exception as error:
+        print("Calendar error:", error)
+        return "I couldn't reach your calendar."
+    if got is None:
+        return ("Your calendar isn't connected. In Google Calendar copy the "
+                "secret address in iCal format and put it in settings.json "
+                "as calendar_ics.")
+    events, word = got
+    label = "tomorrow" if "tomorrow" in word else "this week" if "week" in word else "today"
+    if not events:
+        return "You have nothing on your calendar %s." % label
+    bits = []
+    for when, allday, title in events[:6]:
+        stamp = "" if allday else " at " + when.strftime("%I:%M %p").lstrip("0")
+        day = when.strftime("%A ") if "week" in word else ""
+        bits.append("%s%s%s" % (day, title, stamp))
+    more = (" and %d more" % (len(events) - 6)) if len(events) > 6 else ""
+    return "You have %d event%s %s: %s%s." % (
+        len(events), "" if len(events) == 1 else "s", label, "; ".join(bits), more)
+
+
+# ---------- email (read-only IMAP) ----------
+def email_summary():
+    host = settings.get("email_imap")
+    user = settings.get("email_user")
+    password = secret_get("email_password")
+    if not (host and user and password):
+        return ("Email isn't connected. Run python optimus.py "
+                "--setup-email once.")
+    import imaplib
+    from email.header import decode_header, make_header
+    from email.parser import BytesHeaderParser
+    try:
+        box = imaplib.IMAP4_SSL(host, timeout=20)
+        box.login(user, password)
+        box.select("INBOX", readonly=True)          # never marks anything read
+        _, data = box.search(None, "UNSEEN")
+        ids = data[0].split()
+        lines = []
+        for num in ids[-3:][::-1]:
+            _, msg = box.fetch(num, "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])")
+            head = BytesHeaderParser().parsebytes(msg[0][1])
+            sender = str(make_header(decode_header(head.get("From", ""))))
+            sender = re.sub(r"<.*?>", "", sender).strip().strip('"') or "someone"
+            subject = str(make_header(decode_header(head.get("Subject", "")))) or "no subject"
+            lines.append("%s about %s" % (sender[:40], subject[:70]))
+        box.logout()
+    except Exception as error:
+        print("Email error:", error)
+        return "I couldn't reach your email."
+    if not ids:
+        return "You have no unread emails."
+    return "You have %d unread email%s. Newest: %s." % (
+        len(ids), "" if len(ids) == 1 else "s", "; ".join(lines))
+
+
+def setup_email():
+    import getpass
+    try:
+        import keyring
+    except Exception:
+        print("Please run:  pip install keyring   and then try again.")
+        return
+    load_settings()
+    print("Read-only email setup. For Gmail create an App Password first.")
+    host = input("IMAP server (for Gmail: imap.gmail.com): ").strip()
+    user = input("Email address: ").strip()
+    password = getpass.getpass("App password (hidden): ").strip()
+    if host and user and password:
+        save_setting("email_imap", host)
+        save_setting("email_user", user)
+        keyring.set_password(SECRET_SERVICE, "email_password", password)
+        print("Saved. Say: any new email.")
+
+
+def agenda_command(t, words):
+    if any(p in t for p in ("my calendar", "my schedule", "my agenda",
+                            "my meetings", "next meeting", "my events",
+                            "what s on today", "what is on today")):
+        return calendar_summary("tomorrow" if "tomorrow" in words
+                                else "week" if "week" in words else "today")
+    if any(p in t for p in ("any new email", "any new emails", "check my email",
+                            "check my emails", "unread email", "my inbox",
+                            "new mail")):
+        return email_summary()
+    return None
+
+
 def quick_reply(t, words):
     n = USER_NAME
     tokens = t.split()
@@ -8783,7 +9799,9 @@ def do_command(text):
                             "restart my brain", "wake your brain",
                             "check ollama")):
         return brain_status()
-    for handler in (orb_command, vocab_command):
+    for handler in (orb_command, vocab_command, profile_command,
+                    persona_command, briefing_command, agenda_command,
+                    plugin_command):
         reply = handler(t, words)
         if reply:
             return reply
@@ -8934,12 +9952,59 @@ def build_system_prompt(question=""):
     return " ".join(parts)
 
 
-def key_text():
+SECRET_SERVICE = "Optimus"
+
+
+def secret_get(name, path=None):
+    """A secret from Windows Credential Manager, else from its old text file."""
     try:
-        with open(KEY_FILE, encoding="utf-8") as f:
-            return f.read().strip()
+        import keyring
+        value = keyring.get_password(SECRET_SERVICE, name)
+        if value:
+            return value.strip()
     except Exception:
-        return ""
+        pass
+    if path:
+        try:
+            with open(path, encoding="utf-8") as f:
+                return f.read().strip()
+        except Exception:
+            pass
+    return ""
+
+
+def store_secrets():
+    """--store-secrets: move the key and Telegram files into Credential Manager."""
+    try:
+        import keyring
+    except Exception:
+        print("Please run:  pip install keyring   and then try again.")
+        return
+    moved = 0
+    for name, path in (("api_key", KEY_FILE), ("telegram_token", TELEGRAM_TOKEN_FILE),
+                       ("telegram_secret", TELEGRAM_SECRET_FILE)):
+        if not os.path.exists(path):
+            continue
+        with open(path, encoding="utf-8") as f:
+            value = f.read().strip()
+        if not value:
+            continue
+        keyring.set_password(SECRET_SERVICE, name, value)
+        if keyring.get_password(SECRET_SERVICE, name) == value:
+            try:
+                os.replace(path, path + ".moved")     # kept as a backup
+            except Exception:
+                pass
+            moved += 1
+            print("Stored %s in Windows Credential Manager." % name)
+        else:
+            print("Could not verify %s, so its file was left alone." % name)
+    print("Done. %d secret(s) moved. The old files were renamed to *.moved; "
+          "delete them once Optimus works." % moved)
+
+
+def key_text():
+    return secret_get("api_key", KEY_FILE)
 
 
 def online_ready():
@@ -8962,13 +10027,23 @@ def warm_up():
 def split_stream(chunks, collected):
     """Turn a stream of text pieces into whole sentences."""
     buffer = ""
+    first = True
     for piece in chunks:
         collected.append(piece)
         buffer += piece
         while True:
             match = re.search(r"(.+?[.!?])\s+", buffer, re.S)
+            if first and not match:
+                # nothing finished yet: start talking at the first comma
+                early = re.match(r"(\s*(?:\S+\s+){5,}?\S+?[,;:])\s+", buffer)
+                if early:
+                    first = False
+                    yield early.group(1).strip()
+                    buffer = buffer[early.end():]
+                    continue
             if not match:
                 break
+            first = False
             yield match.group(1).strip()
             buffer = buffer[match.end():]
     if buffer.strip():
@@ -9034,9 +10109,47 @@ def stream_anthropic(payload, search=False):
 
 
 def online_chunks(system, messages, search):
-    payload = {"model": ONLINE_MODEL, "max_tokens": 320, "stream": True,
+    payload = {"model": settings.get("online_model") or ONLINE_MODEL,
+               "max_tokens": 320, "stream": True,
                "system": system, "messages": messages}
+    if settings.get("tools", True):
+        return online_with_tools(payload, search)
     return stream_anthropic(payload, search)
+
+
+def online_with_tools(payload, search):
+    """Claude with tools; if that fails before any text, plain Claude."""
+    started = False
+    try:
+        for piece in stream_with_tools(payload, search):
+            started = True
+            yield piece
+    except Exception as error:
+        if started:
+            raise
+        print("Tool calling unavailable, using plain Claude:", error)
+        for piece in stream_anthropic(payload, search):
+            yield piece
+
+
+HARD_CUES = ("explain", "why ", "how does", "how do", "how to", "write",
+             "code", "debug", "compare", "difference", "essay", "summar",
+             "translate", "calculate", "plan", "analy", "solve", "derive",
+             "algorithm", "step by step", "pros and cons", "research",
+             "recommend", "review", "design", "prove", "equation")
+
+
+def brain_prefers_local(question, context):
+    """Auto routing: short, simple chat can be answered by the local model."""
+    route = settings.get("brain_route", "auto")
+    if route == "online":
+        return False
+    if route == "local":
+        return True
+    if context or len(question.split()) > 14:
+        return False
+    q = question.lower()
+    return not any(c in q for c in HARD_CUES)
 
 
 def ask_brain(question, context="", note=None):
@@ -9051,8 +10164,9 @@ def ask_brain(question, context="", note=None):
         system += " " + (note or RESEARCH_NOTE) + " Text: " + context
     collected = []
     started = False
+    local_first = brain_prefers_local(question, context)
     try:
-        if online_ready():
+        if online_ready() and not local_first:
             try:
                 for sentence in split_stream(
                         online_chunks(system, history, ONLINE_WEB_SEARCH),
@@ -9070,9 +10184,21 @@ def ask_brain(question, context="", note=None):
                     online_state["warned"] = True
                     yield ("My online brain isn't reachable, so I'll use my "
                            "offline one.")
-        for sentence in split_stream(local_chunks(system, history),
-                                     collected):
-            yield sentence
+        try:
+            for sentence in split_stream(local_chunks(system, history),
+                                         collected):
+                started = True
+                yield sentence
+        except Exception as error:
+            # the local brain is down: let Claude answer instead, if we can
+            if started or not (online_ready() and local_first):
+                raise
+            print("Local brain failed, trying the online one:", error)
+            collected.clear()
+            for sentence in split_stream(
+                    online_chunks(system, history, ONLINE_WEB_SEARCH),
+                    collected):
+                yield sentence
     finally:
         # Runs on success, failure AND when the user interrupts mid-answer,
         # so the conversation memory keeps whatever was actually said.
@@ -9269,7 +10395,8 @@ def vision_local_chunks(system, question, image_b64):
 
 def vision_online_chunks(system, question, image_b64):
     payload = {
-        "model": ONLINE_MODEL, "max_tokens": 400, "stream": True,
+        "model": settings.get("online_model") or ONLINE_MODEL,
+        "max_tokens": 400, "stream": True,
         "system": system,
         "messages": [{"role": "user", "content": [
             {"type": "image", "source": {"type": "base64",
@@ -9407,7 +10534,7 @@ def start_tray():
             try:
                 icon.stop()
             finally:
-                os._exit(0)
+                quit_all()
 
         menu = pystray.Menu(
             pystray.MenuItem("Open dashboard", open_dashboard,
@@ -12758,6 +13885,32 @@ class DeckHud:
         else:
             self.open()
 
+    def shutdown(self):
+        """Ask the deck (and its orb) to close, then make sure it is gone."""
+        proc = self.proc
+        try:
+            self.send({"t": "quit"})
+        except Exception:
+            pass
+        if proc is None:
+            return
+        end = time.time() + 0.7
+        while time.time() < end and proc.poll() is None:
+            time.sleep(0.05)
+        if proc.poll() is None:
+            try:
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                   capture_output=True, timeout=4,
+                                   creationflags=0x08000000)
+                else:
+                    proc.kill()
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
     # ---- process handling
     def sub_ready(self):
         return (not self.use_fb) and self.alive()
@@ -12774,7 +13927,8 @@ class DeckHud:
                 exe = launcher_exe()
                 flags = 0x08000000 if os.name == "nt" else 0
                 self.proc = subprocess.Popen(
-                    [exe, self.path, "--port", str(self.port)],
+                    [exe, self.path, "--port", str(self.port),
+                     "--parent", str(os.getpid())],
                     cwd=BASE_DIR, creationflags=flags)
             except Exception:
                 log_problem("starting the deck")
@@ -12850,6 +14004,7 @@ class DeckHud:
     def hello(self):
         return {"t": "hello", "version": APP_VERSION, "user": USER_NAME,
                 "voices": list(VOICE_STYLES), "modes": list(MODES),
+                "profiles": ["normal", "study", "coding", "gaming", "night"],
                 "orb_styles": list(ORB_STYLES),
                 "logos": [[label, rel] for label, rel in list_logos()],
                 "logo": settings.get("logo_file") or ORB_IMAGE,
@@ -12858,11 +14013,18 @@ class DeckHud:
                     "voice_lock": bool(lock_enabled()),
                     "voice_speed": float(settings.get("voice_speed", 1.0)),
                     "mode": settings.get("mode", "normal"),
+                    "profile": settings.get("profile", "normal"),
                     "voice_style": current_style(),
                     "orb_style": settings.get("orb_style", ORB_STYLE),
                     "orb_size": int(settings.get("orb_size", ORB_SIZE)),
                     "hud_on_start": bool(settings.get("hud_on_start", True)),
-                    "hud_on_unlock": bool(settings.get("hud_on_unlock", True))}}
+                    "hud_on_unlock": bool(settings.get("hud_on_unlock", True)),
+                    "sync_theme": bool(settings.get("sync_theme", True)),
+                    "startup_fx": bool(settings.get("startup_fx", False)),
+                    "startup_scene": settings.get("startup_scene", "Diagnostics"),
+                    "screen_fx": settings.get("screen_fx", "Random"),
+                    **orb_cfg()},
+                "screen_fx_list": ["Random"] + SCREEN_FX + ["Off"]}
 
     def read_loop(self, c):
         buf = b""
@@ -12880,7 +14042,9 @@ class DeckHud:
                         log_problem("a message from the deck")
 
     SETTABLE = {"headphones", "voice_lock", "voice_speed", "mode",
-                "voice_style", "hud_on_start", "hud_on_unlock"}
+                "voice_style", "hud_on_start", "hud_on_unlock",
+                "deck_theme", "sync_theme", "startup_fx", "startup_scene",
+                "screen_fx"} | set(ORB_CFG_DEFAULTS)
 
     def handle(self, m):
         t = m.get("t")
@@ -12895,6 +14059,10 @@ class DeckHud:
             k, v = m.get("k"), m.get("v")
             if k in self.SETTABLE:
                 save_setting(k, v)
+            elif k == "profile" and v in ("normal", "study", "coding",
+                                           "gaming", "night"):
+                apply_work_profile(v)
+                self.send(self.hello())       # the pickers show the new values
             elif k == "orb_style" and v in ORB_STYLES:
                 orb_cmds.put(("style", v))
             elif k == "orb_size":
@@ -12931,6 +14099,9 @@ class DeckHud:
                 ctypes.windll.user32.LockWorkStation()
             elif a == "panel":
                 orb_cmds.put(("panel",))
+            elif a == "intro":
+                name = m.get("name")
+                orb_cmds.put(("assemble", name if name and name != "Random" else None))
             elif a == "logo":
                 rel = m.get("rel")
                 if rel in [r for _, r in list_logos()]:
@@ -12985,15 +14156,25 @@ class DeckHud:
 
     def orb_loop(self):
         """Feeds the Qt orb: mode, voice level, position, colour."""
+        last_ping = last_cfg = 0.0
         while True:
             time.sleep(0.033)
+            if time.time() - last_cfg > 1.0 and self.alive():
+                last_cfg = time.time()
+                try:
+                    self.send(dict(orb_cfg(), t="ocfg"))
+                except Exception:
+                    pass
+            if time.time() - last_ping > 2.0 and self.alive():
+                last_ping = time.time()
+                self.send({"t": "ping"})
             if not (orb_pub["ready"] and self.sub_ready()):
                 continue
             try:
                 mode = orb_state["mode"]
                 self.send({"t": "o", "m": mode,
                            "l": round(float(orb_state.get("level", 0.0)), 3),
-                           "c": ORB_COLORS.get(mode, ORB_COLORS["idle"]),
+                           "c": orb_color(mode),
                            "v": orb_pub["vis"], "s": orb_pub["size"],
                            "x": orb_pub["x"], "y": orb_pub["y"],
                            "st": orb_pub["style"],
@@ -13124,7 +14305,7 @@ def process_command(command):
             and not any(w in command.split() for w in PC_WORDS)):
         say(farewell())
         wait_speech()
-        os._exit(0)
+        quit_all()
     if is_end(command):
         say(farewell())
         wait_speech()
@@ -13182,6 +14363,18 @@ if __name__ == "__main__":
                 label for label, rel in found)))
         except Exception as error:
             print("Couldn't import the logo sheet:", error)
+        sys.exit(0)
+    if "--memory" in sys.argv:
+        memory_cli(sys.argv[sys.argv.index("--memory") + 1:])
+        sys.exit(0)
+    if "--setup-email" in sys.argv:
+        setup_email()
+        sys.exit(0)
+    if "--store-secrets" in sys.argv:
+        store_secrets()
+        sys.exit(0)
+    if "--latency" in sys.argv:
+        latency_report()
         sys.exit(0)
     if "--voice-test" in sys.argv:
         import wave
@@ -13265,7 +14458,9 @@ if __name__ == "__main__":
     print("Loading the voice...")
     try:
         tts = load_kokoro()
+        STARTUP["tts"] = True
     except Exception as error:
+        STARTUP["tts"] = False
         print("Natural voice unavailable, using the basic voice:", error)
     threading.Thread(target=synth_worker, daemon=True).start()
     threading.Thread(target=play_worker, daemon=True).start()
@@ -13274,6 +14469,7 @@ if __name__ == "__main__":
 
     print("Loading the ears...")
     model = load_whisper()
+    STARTUP["stt"] = True
     if WAKE_MODEL:
         try:
             wake_model = WhisperModel(WAKE_MODEL, device="cpu",
@@ -13291,6 +14487,10 @@ if __name__ == "__main__":
     threading.Thread(target=scheduler_loop, daemon=True).start()
     threading.Thread(target=warm_up, daemon=True).start()
     threading.Thread(target=news_loop, daemon=True).start()
+    load_plugins()
+    threading.Thread(target=summary_loop, daemon=True).start()
+    threading.Thread(target=briefing_loop, daemon=True).start()
+    threading.Thread(target=nudge_loop, daemon=True).start()
     threading.Thread(target=ollama_watchdog, daemon=True).start()
     threading.Thread(target=battery_loop, daemon=True).start()
     threading.Thread(target=telegram_loop, daemon=True).start()
@@ -13391,6 +14591,10 @@ if __name__ == "__main__":
                 active = False
             continue
         direct = ptt_down or active or dictation["on"]
+        lat["t0"] = time.time()
+        if not direct and len(audio) < SAMPLE_RATE * 0.3:
+            lat["t0"] = None
+            continue          # too short to hold the wake word: skip Whisper
         if not direct and wake_model is not None:
             quick, _ = transcribe(wake_model, audio, prompt="Optimus.",
                                   beam=1, strict=False)
@@ -13404,7 +14608,9 @@ if __name__ == "__main__":
             continue
         set_orb("thinking")
         text, raw = transcribe(model, audio)
+        lat["stt"] = time.time() - (lat["t0"] or time.time())
         if not text:
+            lat["t0"] = None
             continue
         print("Heard:", text)
         log_event("heard", text)
